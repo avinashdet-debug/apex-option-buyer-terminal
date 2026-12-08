@@ -1,0 +1,5 @@
+{
+  "webapp_url": "https://script.google.com/macros/s/<YOUR_DEPLOYMENT_ID>/exec",
+  "token": "<YOUR_BRIDGE_SECRET_TOKEN>",
+  "interval": 30
+}

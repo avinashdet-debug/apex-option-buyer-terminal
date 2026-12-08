@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #0b1120;
+      color: #e2e8f0;
+      font-size: 12px;
+    }
+    .hdr {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #1e293b;
+      margin-bottom: 10px;
+    }
+    .brand { font-weight: 800; font-size: 13px; color: #f8fafc; letter-spacing: 0.4px; }
+    .pill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      background: #1e293b;
+      color: #38bdf8;
+    }
+    .pill.live { background: #064e3b; color: #34d399; }
+    .verdict {
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+      background: #1e293b;
+      border: 1px solid #334155;
+    }
+    .verdict.ce { background: #064e3b; border-color: #10b981; }
+    .verdict.pe { background: #7f1d1d; border-color: #ef4444; }
+    .verdict-title { font-weight: 800; font-size: 14px; margin-bottom: 3px; }
+    .verdict-sub { font-size: 11px; color: #cbd5e1; line-height: 1.35; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+    .card {
+      background: #111827;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .lbl { font-size: 10px; color: #94a3b8; text-transform: uppercase; }
+    .val { font-size: 14px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
+    .sub { font-size: 10px; color: #64748b; margin-top: 2px; }
+    .bar-wrap { background: #1e293b; height: 8px; border-radius: 4px; overflow: hidden; margin-top: 5px; }
+    .bar-ce { height: 100%; background: #10b981; transition: width 0.3s; }
+    .bar-pe { height: 100%; background: #ef4444; transition: width 0.3s; }
+    .ctrl {
+      background: #111827;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    label { display: block; font-size: 10px; color: #94a3b8; margin: 6px 0 3px; text-transform: uppercase; }
+    select, input {
+      width: 100%;
+      padding: 6px 8px;
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+    button {
+      border: none;
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-weight: 700;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-green { background: #059669; color: #fff; }
+    .btn-red { background: #dc2626; color: #fff; }
+    .btn-slate { background: #334155; color: #e2e8f0; }
+    .pick {
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+      padding: 7px 9px;
+      margin-top: 6px;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; word-break: break-all; }
+    .green { color: #34d399; }
+    .red { color: #f87171; }
+    .amber { color: #fbbf24; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="brand">⚡ APEX OPTION BUYER</div>
+    <div id="statusPill" class="pill">SYNCING</div>
+  </div>
+
+  <div id="verdictBox" class="verdict">
+    <div id="verdictTitle" class="verdict-title">⏳ WAITING FOR DATA</div>
+    <div id="verdictSub" class="verdict-sub">Start Chrome CDP Feeder or click Direct Refresh below.</div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <div class="lbl">CE Conviction</div>
+      <div id="ceScore" class="val green">50 / 100</div>
+      <div class="bar-wrap"><div id="ceBar" class="bar-ce" style="width:50%"></div></div>
+    </div>
+    <div class="card">
+      <div class="lbl">PE Conviction</div>
+      <div id="peScore" class="val red">50 / 100</div>
+      <div class="bar-wrap"><div id="peBar" class="bar-pe" style="width:50%"></div></div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <div class="lbl">Spot / Futures</div>
+      <div id="spotVal" class="val">--</div>
+      <div id="futVal" class="sub">Fut: --</div>
+    </div>
+    <div class="card">
+      <div class="lbl">VIX / Net GEX</div>
+      <div id="vixVal" class="val">--</div>
+      <div id="gexVal" class="sub">GEX: --</div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <div class="lbl">ATM Straddle</div>
+      <div id="straddleVal" class="val">--</div>
+      <div id="wallsVal" class="sub">Walls: --</div>
+    </div>
+    <div class="card">
+      <div class="lbl">Cycle & Timer</div>
+      <div id="cycleVal" class="val">#0</div>
+      <div id="timerVal" class="sub">Next sync: 30s</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:10px">
+    <div class="lbl">Top Buyer Contract Picks</div>
+    <div id="pickCe" class="pick">CE #1: --</div>
+    <div id="pickPe" class="pick">PE #1: --</div>
+    <div id="paperBox" class="sub" style="margin-top:6px;color:#cbd5e1">Paper: FLAT</div>
+  </div>
+
+  <div class="ctrl">
+    <div class="lbl">Live Controls (Synced with Sheet & Chrome CDP)</div>
+    <label>Symbol</label>
+    <input id="symInput" value="NIFTY" placeholder="NIFTY, BANKNIFTY, RELIANCE..." />
+    <label>Expiry</label>
+    <select id="expSelect"><option value="AUTO_NEAREST">AUTO_NEAREST</option></select>
+    <label><input id="paperChk" type="checkbox" checked style="width:auto;margin-right:6px">Auto Paper Trading</label>
+
+    <div class="btn-row">
+      <button class="btn-primary" onclick="saveCfg()">Apply Config</button>
+      <button class="btn-slate" onclick="directRefresh()">Direct Fetch Now</button>
+    </div>
+    <div class="btn-row">
+      <button id="loopBtn" class="btn-green" onclick="toggleLoop()">Start 30s Direct Loop</button>
+      <button class="btn-slate" onclick="pollNow()">Sync View</button>
+    </div>
+    <div id="msgBox" class="sub" style="margin-top:6px"></div>
+  </div>
+
+  <div class="card">
+    <div class="lbl">Chrome Debugging Bridge Config</div>
+    <div class="sub" style="margin-top:4px">Web App URL:</div>
+    <div id="webappUrl" class="mono amber">--</div>
+    <div class="sub" style="margin-top:4px">Token:</div>
+    <div id="bridgeToken" class="mono green">--</div>
+  </div>
+
+  <script>
+    let directLoop = false;
+    let countdown = 30;
+    let uiTimer = null;
+
+    function setMsg(t, isErr) {
+      const el = document.getElementById('msgBox');
+      el.textContent = t;
+      el.style.color = isErr ? '#f87171' : '#34d399';
+    }
+
+    function pollNow() {
+      google.script.run.withSuccessHandler(renderState).getSidebarState();
+    }
+
+    function directRefresh() {
+      setMsg('Fetching NSE directly...', false);
+      google.script.run
+        .withSuccessHandler((res) => {
+          if (res && res.ok) setMsg('Updated #' + res.cycle + ' (' + res.latencyMs + 'ms)', false);
+          else setMsg((res && res.error) || 'Direct fetch failed', true);
+          pollNow();
+        })
+        .withFailureHandler((err) => setMsg(err.message || String(err), true))
+        .runDirectGasRefresh();
+    }
+
+    function saveCfg() {
+      const sym = document.getElementById('symInput').value;
+      const exp = document.getElementById('expSelect').value;
+      const paper = document.getElementById('paperChk').checked;
+      setMsg('Saving config...', false);
+      google.script.run.withSuccessHandler((st) => {
+        renderState(st);
+        setMsg('Config saved! Next 30s tick uses ' + sym, false);
+      }).updateSidebarConfig(sym, exp, paper);
+    }
+
+    function toggleLoop() {
+      directLoop = !directLoop;
+      const btn = document.getElementById('loopBtn');
+      btn.textContent = directLoop ? 'Stop 30s Direct Loop' : 'Start 30s Direct Loop';
+      btn.className = directLoop ? 'btn-red' : 'btn-green';
+      if (directLoop) {
+        countdown = 1;
+      }
+    }
+
+    function renderState(s) {
+      if (!s) return;
+      const pill = document.getElementById('statusPill');
+      pill.textContent = (s.source || 'IDLE') + ' #' + (s.cycle || 0);
+      pill.className = 'pill ' + ((s.cycle || 0) > 0 ? 'live' : '');
+
+      const vb = document.getElementById('verdictBox');
+      vb.className = 'verdict ' + ((s.verdict || '').indexOf('CE') >= 0 ? 'ce' : (s.verdict || '').indexOf('PE') >= 0 ? 'pe' : '');
+      document.getElementById('verdictTitle').textContent = s.verdict || '⏳ WAITING';
+      document.getElementById('verdictSub').textContent = s.verdictReason || '';
+
+      const ce = s.ceScore || 50;
+      const pe = s.peScore || 50;
+      document.getElementById('ceScore').textContent = ce + ' / 100';
+      document.getElementById('peScore').textContent = pe + ' / 100';
+      document.getElementById('ceBar').style.width = ce + '%';
+      document.getElementById('peBar').style.width = pe + '%';
+
+      document.getElementById('spotVal').textContent = s.spot ? s.spot.toFixed(1) : '--';
+      document.getElementById('futVal').textContent = s.futLtp ? ('Fut: ' + s.futLtp.toFixed(1) + ' (' + (s.futBasis >= 0 ? '+' : '') + s.futBasis.toFixed(1) + ')') : 'Fut: --';
+      document.getElementById('vixVal').textContent = s.vix ? s.vix.toFixed(2) : '--';
+      document.getElementById('gexVal').textContent = s.totalNetGex != null ? ('GEX: ' + s.totalNetGex.toFixed(1) + 'Cr | MP ' + s.maxPain) : 'GEX: --';
+      document.getElementById('straddleVal').textContent = s.atmStrike ? (s.atmStrike + ' @ ' + s.atmStraddle.toFixed(1)) : '--';
+      document.getElementById('wallsVal').textContent = s.callWall ? ('CE:' + s.callWall + ' / PE:' + s.putWall) : 'Walls: --';
+      document.getElementById('cycleVal').textContent = '#' + (s.cycle || 0) + ' (' + (s.istNowStr || '--') + ')';
+
+      const fmtPick = (p, lbl) => p ? (lbl + ' ' + p.strike + ' @ ₹' + p.ltp.toFixed(1) + ' | Δ ' + p.delta.toFixed(2) + ' | Γ/Θ ' + p.gammaThetaRatio.toFixed(1) + ' | ' + p.score + '/100') : (lbl + ': --');
+      document.getElementById('pickCe').textContent = fmtPick(s.topCe, 'CE #1');
+      document.getElementById('pickPe').textContent = fmtPick(s.topPe, 'PE #1');
+      document.getElementById('paperBox').textContent = s.paper ? ('Paper: ' + s.paper.status + ' | ' + s.paper.contract + ' | MTM ₹' + Math.round(s.paper.mtmRs || 0)) : 'Paper: FLAT';
+
+      if (s.config) {
+        if (document.activeElement.id !== 'symInput') document.getElementById('symInput').value = s.config.symbol || 'NIFTY';
+        document.getElementById('paperChk').checked = !!s.config.paperEnabled;
+        document.getElementById('webappUrl').textContent = s.config.webAppUrl || '(Deploy Web App in Apps Script)';
+        document.getElementById('bridgeToken').textContent = s.config.token || '--';
+      }
+
+      if (s.expiries && s.expiries.length) {
+        const sel = document.getElementById('expSelect');
+        const curr = (s.config && s.config.expiryMode) || sel.value;
+        sel.innerHTML = '<option value="AUTO_NEAREST">AUTO_NEAREST</option>' + s.expiries.map((e) => '<option value="' + e + '">' + e + '</option>').join('');
+        sel.value = curr;
+      }
+    }
+
+    function startHudTicker() {
+      pollNow();
+      let tickCounter = 0;
+      uiTimer = setInterval(() => {
+        tickCounter++;
+        if (directLoop) {
+          countdown--;
+          document.getElementById('timerVal').textContent = 'Direct fetch in: ' + countdown + 's';
+          if (countdown <= 0) {
+            countdown = 30;
+            directRefresh();
+          }
+        } else {
+          document.getElementById('timerVal').textContent = 'CDP HUD sync (' + (5 - (tickCounter % 5)) + 's)';
+          if (tickCounter % 5 === 0) pollNow();
+        }
+      }, 1000);
+    }
+
+    startHudTicker();
+  </script>
+</body>
+</html>

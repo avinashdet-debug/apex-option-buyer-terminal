@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: apex-nse-curl-cffi-relay
+    runtime: docker
+    dockerfilePath: ./cloud_deploy/Dockerfile
+    dockerContext: .
+    envVars:
+      - key: FEEDER_MODE
+        value: server
+      - key: APEX_TOKEN
+        sync: false
+    healthCheckPath: /health

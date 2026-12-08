@@ -1,0 +1,5 @@
+bridge_config.json
+chrome_extension/
+__pycache__/
+*.pyc
+.env

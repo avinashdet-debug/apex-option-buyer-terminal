@@ -1,0 +1,15 @@
+[Unit]
+Description=APEX NSE Option Buyer 30s Headless curl_cffi Feeder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/apex-feeder
+ExecStart=/opt/apex-feeder/venv/bin/python -u /opt/apex-feeder/apex_curl_cffi_feeder.py
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,57 @@
+name: APEX Live NSE 30s Market Automation (curl_cffi)
+
+on:
+  schedule:
+    # Mon-Fri Morning Session: 03:35 UTC = 09:05 IST (arms 09:05 -> streams 09:15-12:18 IST)
+    - cron: '35 3 * * 1-5'
+    # Mon-Fri Afternoon Session: 06:40 UTC = 12:10 IST (streams 12:10-15:32 IST + EOD close + AUTO-OFF)
+    - cron: '40 6 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode'
+        required: true
+        default: 'smoke_test'
+        type: choice
+        options:
+          - smoke_test
+          - test_once_force
+          - stream_market_hours
+
+jobs:
+  apex-live-stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 215
+    env:
+      APEX_WEBAPP_URL: ${{ secrets.APEX_WEBAPP_URL }}
+      APEX_TOKEN: ${{ secrets.APEX_TOKEN }}
+      APEX_PROXY_URL: ${{ secrets.APEX_PROXY_URL }}
+    steps:
+      - name: Checkout APEX Terminal
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: cloud_deploy/requirements.txt
+
+      - name: Install curl_cffi
+        run: python -m pip install --upgrade pip && pip install -r cloud_deploy/requirements.txt
+
+      - name: Run Smoke Test (Zero-Write NSE curl_cffi Check)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke_test'
+        run: python -u apex_curl_cffi_feeder.py --smoke-test
+
+      - name: Run Forced Single Push (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'test_once_force'
+        run: python -u apex_curl_cffi_feeder.py --once --force
+
+      - name: Run Scheduled Morning Session (09:05-12:18 IST)
+        if: github.event.schedule == '35 3 * * 1-5'
+        run: python -u apex_curl_cffi_feeder.py --until-ist 12:18 --exit-when-closed
+
+      - name: Run Scheduled Afternoon Session + EOD Auto-OFF (12:10-15:33 IST)
+        if: github.event.schedule == '40 6 * * 1-5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'stream_market_hours')
+        run: python -u apex_curl_cffi_feeder.py --until-ist 15:33 --exit-when-closed
