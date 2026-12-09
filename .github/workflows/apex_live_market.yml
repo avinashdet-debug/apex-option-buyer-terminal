@@ -22,6 +22,9 @@ jobs:
   apex-live-stream:
     runs-on: ubuntu-latest
     timeout-minutes: 215
+    concurrency:
+      group: apex-live-stream
+      cancel-in-progress: true
     env:
       APEX_WEBAPP_URL: ${{ secrets.APEX_WEBAPP_URL }}
       APEX_TOKEN: ${{ secrets.APEX_TOKEN }}
