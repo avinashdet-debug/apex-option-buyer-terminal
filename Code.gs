@@ -1957,9 +1957,9 @@ function computeConvictionEngine_(m) {
   const p4Ce = clamp_(Math.round(50 + gexBoost + clamp_(callDistPct * 15, -15, 20) + (m.spot > m.maxPain ? 6 : -4) + (m.wallShiftBias || 0)), 0, 100);
   const p4Pe = clamp_(Math.round(50 + gexBoost + clamp_(putDistPct * 15, -15, 20) + (m.spot < m.maxPain ? 6 : -4) - (m.wallShiftBias || 0)), 0, 100);
 
-  // Pillar 5 (15%): IV Skew, IV-VWAP Regime, Straddle Expansion, Γ/|Θ| & Dynamic PCR Slope
+  // Pillar 5 (15%): IV Skew, IV-VWAP Regime, spotScale Straddle Expansion, Γ/|Θ| & Dynamic PCR Slope
   const ivSkew = m.atmPeIv - m.atmCeIv;
-  const stradBoost = m.dStraddle5m > 0.5 ? 9 : m.dStraddle5m < -2.0 ? -9 : 0;
+  const stradBoost = m.dStraddle5m > 0.5 * spotScale ? 9 : m.dStraddle5m < -2.0 * spotScale ? -9 : 0;
   const ivVsVwap = m.greekSummary && m.greekSummary.ivVsVwap != null ? Number(m.greekSummary.ivVsVwap) : 0;
   const ivVwapBoost = ivVsVwap >= 0.25 && (m.dStraddle5m || 0) >= 0 ? 4 : ivVsVwap <= -0.35 && (m.dStraddle5m || 0) <= 0 ? -4 : 0;
   const pcrSlope = (m.dPcr5m || 0) * 0.65 + (m.dPcr15m || 0) * 0.35;
@@ -2150,6 +2150,35 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   const marketIsOpen = isMarketOpenStatus_(state.marketStatus);
 
   // 1. Manage existing open position
+  if (openPos) {
+    // Prevent cross-day or post-expiry PAUSED deadlock if feeder stopped before 15:25 IST
+    const todayIst = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+    const entryIst = openPos.entryTsMs
+      ? Utilities.formatDate(new Date(openPos.entryTsMs), 'Asia/Kolkata', 'yyyy-MM-dd')
+      : todayIst;
+    const posExpired =
+      Boolean(openPos.expiry) && parseNseDate_(openPos.expiry, 15, 30, 0) < Date.now();
+    if (entryIst !== todayIst || posExpired) {
+      const settleBid = openPos.lastBid > 0 ? openPos.lastBid : openPos.entryAsk;
+      const settleMtm = (settleBid - openPos.entryAsk) * openPos.lotSize;
+      const settleReason = posExpired ? 'EXPIRED AUTO SETTLE' : 'PRIOR-DAY AUTO SETTLE';
+      updatePaperRow_(
+        paperSh,
+        openPos.rowIdx,
+        settleBid,
+        openPos.peakBid,
+        openPos.ratchetSl || 0,
+        openPos.entryScore || 0,
+        state.istNowStr + ' CLOSED',
+        settleReason,
+        settleMtm
+      );
+      props.deleteProperty(PROP_KEYS.PAPER_OPEN);
+      recomputePaperHeader_(paperSh, null);
+      openPos = null;
+    }
+  }
+
   if (openPos) {
     // Guard against symbol or expiry switches evaluating against wrong option chain
     if (
@@ -2606,10 +2635,10 @@ function renderChainSheet_(ctx) {
     bgMatrix.push(rowBg);
   });
 
-  // Clear stale rows & backgrounds beyond current slice if window shrank
-  const maxRows = sh.getMaxRows();
-  if (maxRows > slice.length + 2) {
-    sh.getRange(slice.length + 3, 1, maxRows - (slice.length + 2), 37).clearContent().setBackground(null);
+  // Clear stale trailing rows & backgrounds only beyond active slice (using getLastRow, not maxRows!)
+  const lastRow = sh.getLastRow();
+  if (lastRow > slice.length + 2) {
+    sh.getRange(slice.length + 3, 1, lastRow - (slice.length + 2), 37).clearContent().setBackground(null);
   }
 
   const rng = sh.getRange(3, 1, matrix.length, 37);
@@ -2844,12 +2873,12 @@ function extractFutures_(futPayload, spot, symbol, lotOverride, props, explicitL
   const out = { ltp: 0, change: 0, pChange: 0, oi: 0, volume: 0, basis: 0, lotSize: lotSize, contract: '--', vsOpen: 0, dayRangePos: 50 };
   if (!futPayload || !futPayload.data || !futPayload.data.length) return out;
 
-  // Sort futures ascending by earliest expiryDate so next-month turnover spikes never supersede near-month
-  const sortedFut = futPayload.data.slice().sort((a, b) => {
-    const da = a && a.expiryDate ? parseNseDate_(a.expiryDate, 15, 30, 0) : Infinity;
-    const db = b && b.expiryDate ? parseNseDate_(b.expiryDate, 15, 30, 0) : Infinity;
-    return da - db;
-  });
+  // Sort futures ascending by earliest expiryDate (or contract date) so next-month turnover spikes never supersede near-month
+  const getFutExpMs = (it) => {
+    const raw = (it && it.expiryDate) || (String((it && it.contract) || '').match(/\d{2}-[A-Za-z]{3}-\d{4}/) || [])[0] || '';
+    return raw ? parseNseDate_(raw, 15, 30, 0) : Infinity;
+  };
+  const sortedFut = futPayload.data.slice().sort((a, b) => getFutExpMs(a) - getFutExpMs(b));
   const d0 = sortedFut[0];
   out.ltp = Number(d0.lastPrice) || 0;
   out.change = Number(d0.change) || 0;

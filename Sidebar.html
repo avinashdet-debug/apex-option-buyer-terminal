@@ -168,7 +168,7 @@
 
     <div class="btn-row">
       <button id="saveCfgBtn" class="btn-primary" onclick="saveCfg()">Apply Config</button>
-      <button id="directBtn" class="btn-slate" onclick="directRefresh()">Direct Fetch Now</button>
+      <button id="directBtn" class="btn-slate" onclick="directRefresh(true)">Direct Fetch Now</button>
     </div>
     <div class="btn-row">
       <button id="loopBtn" class="btn-green" onclick="toggleLoop()">Start 30s Direct Loop</button>
@@ -216,7 +216,7 @@
         .getSidebarState();
     }
 
-    function directRefresh() {
+    function directRefresh(forceManual) {
       if (directInFlight) {
         setMsg('Fetch already in progress...', false);
         return;
@@ -241,7 +241,7 @@
           if (btn) btn.disabled = false;
           setMsg((err && err.message) || String(err), true);
         })
-        .runDirectGasRefresh(true);
+        .runDirectGasRefresh(forceManual === true);
     }
 
     function saveCfg() {
@@ -380,7 +380,7 @@
             document.getElementById('timerVal').textContent = 'Direct fetch in: ' + countdown + 's';
             if (countdown <= 0) {
               countdown = 30;
-              directRefresh();
+              directRefresh(false);
             }
           } else {
             document.getElementById('timerVal').textContent = 'Direct fetch running...';

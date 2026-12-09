@@ -68,6 +68,7 @@ LOT_MAP = {
     "FINNIFTY": 60,
     "MIDCPNIFTY": 120,
     "NIFTYNXT50": 25,
+    "NIFTYFPI": 1100,
 }
 
 ARCHIVE_HOSTS = (
@@ -628,6 +629,7 @@ class NseCurlClient:
         self._chart_cache: dict[str, tuple[float, dict]] = {}
         self._mktlots_cache: dict[str, dict[str, int]] = {}
         self._mktlots_at = 0.0
+        self._mktlots_ttl = 21600.0
 
     def _new_session(self):
         kwargs = {"impersonate": self.impersonate}
@@ -802,7 +804,7 @@ class NseCurlClient:
     def load_mktlots(self, force_refresh: bool = False) -> dict[str, dict[str, int]]:
         if not force_refresh:
             with self._cache_lock:
-                if self._mktlots_cache and (time.time() - self._mktlots_at) < 21600:
+                if self._mktlots_at > 0 and (time.time() - self._mktlots_at) < self._mktlots_ttl:
                     return self._mktlots_cache
                 if MKTLOTS_CACHE_FILE.exists():
                     try:
@@ -811,6 +813,7 @@ class NseCurlClient:
                         if lots and (time.time() - _num(disk.get("fetchedAtEpoch"), 0.0)) < 21600:
                             self._mktlots_cache = lots
                             self._mktlots_at = time.time()
+                            self._mktlots_ttl = 21600.0
                             return self._mktlots_cache
                     except Exception:
                         pass
@@ -821,13 +824,17 @@ class NseCurlClient:
                 with self._cache_lock:
                     self._mktlots_cache = lots
                     self._mktlots_at = time.time()
+                    self._mktlots_ttl = 21600.0
                     try:
                         _atomic_write_text(MKTLOTS_CACHE_FILE, json.dumps({"fetchedAtEpoch": time.time(), "lots": lots}))
                     except Exception:
                         pass
                 return lots
         except Exception as err:
-            print(f"[WARN] fo_mktlots skipped: {err}")
+            print(f"[WARN] fo_mktlots skipped (120s backoff): {err}")
+        with self._cache_lock:
+            self._mktlots_at = time.time()
+            self._mktlots_ttl = 120.0
         return self._mktlots_cache
 
     def lookup_lot_size(self, symbol: str, expiry: str = "") -> int:
@@ -1078,7 +1085,7 @@ class NseCurlClient:
                 pe_tot = ((oc.get("filtered") or {}).get("PE") or {}).get("totOI") or 0
                 pcr_oi = pe_tot / ce_tot if ce_tot > 0 else 0
                 s_spot = float((oc.get("records") or {}).get("underlyingValue") or 0)
-                lot_sz = LOT_MAP.get(scan_sym, 50)
+                lot_sz = self.lookup_lot_size(scan_sym, ex) or LOT_MAP.get(scan_sym, 50)
 
                 yrs = 1.0 / 365.0
                 parts = str(ex).split("-")

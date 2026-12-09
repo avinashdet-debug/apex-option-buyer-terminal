@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -151,6 +152,21 @@ def parse_nse_holiday_date(s: str) -> date | None:
         return None
 
 
+def _atomic_write_text(path: Path, content: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def load_holidays(cdp: CdpClient, force_refresh: bool = False) -> dict[date, str]:
     today = now_ist().date()
     cached = {}
@@ -180,9 +196,9 @@ def load_holidays(cdp: CdpClient, force_refresh: bool = False) -> dict[date, str
             if dt:
                 out_map[dt.isoformat()] = str(item.get("description", "Trading Holiday"))
                 cached[dt] = out_map[dt.isoformat()]
-        HOLIDAY_CACHE_FILE.write_text(
+        _atomic_write_text(
+            HOLIDAY_CACHE_FILE,
             json.dumps({"fetched_date": today.isoformat(), "fo_holidays": out_map}, indent=2),
-            encoding="utf-8",
         )
         print(f"[CALENDAR] Synced {len(cached)} official NSE FO holidays from /api/holiday-master.")
     except Exception as err:
@@ -275,8 +291,9 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
                 '&expiry=' + encodeURIComponent(expiry);
 
   window.__apexChartCache = window.__apexChartCache || {{}};
-  const cachedChart = window.__apexChartCache[cfg.idxName];
-  const needChart = cfg.assetType.toLowerCase().startsWith('ind') && cfg.idxName !== 'NIFTY MIDCAP SELECT' && (!cachedChart || (Date.now() - cachedChart.at) > 90000);
+  const isChartEligible = cfg.assetType.toLowerCase().startsWith('ind') && cfg.idxName !== 'NIFTY MIDCAP SELECT';
+  const cachedChart = isChartEligible ? window.__apexChartCache[cfg.idxName] : null;
+  const needChart = isChartEligible && (!cachedChart || (Date.now() - cachedChart.at) > 90000);
 
   const tasks = [
     fetchJson(ocUrl),
@@ -387,9 +404,9 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     }}
   }}
 
-  // 1s Chart ORB & Chop Metrics
-  let chartMetrics = cachedChart ? cachedChart.data : null;
-  if (rawChart && Array.isArray(rawChart.grapthData)) {{
+  // 1s Chart ORB & Chop Metrics (strictly gated to index assets so Equity mode never leaks cached NIFTY 50 metrics)
+  let chartMetrics = (isChartEligible && cachedChart) ? cachedChart.data : null;
+  if (isChartEligible && rawChart && Array.isArray(rawChart.grapthData)) {{
     const nm = rawChart.grapthData.filter((pt) => Array.isArray(pt) && pt.length >= 2 && pt[1] && (pt.length < 3 || pt[2] === 'NM')).map((pt) => [Number(pt[0]), Number(pt[1])]);
     if (nm.length >= 2) {{
       const firstTs = nm[0][0], lastTs = nm[nm.length - 1][0], currPx = nm[nm.length - 1][1];
@@ -432,8 +449,23 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     }}
   }}
 
-  // OI Spurts filtered by active expiry
+  // OI Spurts filtered by active expiry (+ underlying aggregate)
   let oiSpurts = null;
+  let undInfo = null;
+  if (rawSpU && Array.isArray(rawSpU.data)) {{
+    const u = rawSpU.data.find((x) => x && String(x.symbol || '').toUpperCase() === cfg.symbol);
+    if (u) {{
+      undInfo = {{
+        latestOI: Number(u.latestOI) || 0,
+        prevOI: Number(u.prevOI) || 0,
+        changeInOI: Number(u.changeInOI) || 0,
+        avgInOI: Number(u.avgInOI) || 0,
+        volume: Number(u.volume) || 0,
+        futValue: Number(u.futValue) || 0,
+        optValue: Number(u.optValue) || 0,
+      }};
+    }}
+  }}
   if (rawSpC && Array.isArray(rawSpC.data)) {{
     const strikeTags = {{}}, quadCounts = {{ RR: 0, SR: 0, RS: 0, SS: 0 }}, highlights = [];
     let ceFlowCount = 0, peFlowCount = 0;
@@ -458,7 +490,9 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         }});
       }});
     }});
-    oiSpurts = {{ ts: rawSpC.timestamp || '', quadCounts, ceFlowCount, peFlowCount, highlights, strikeTags }};
+    oiSpurts = {{ ts: rawSpC.timestamp || '', quadCounts, ceFlowCount, peFlowCount, highlights, strikeTags, underlying: undInfo }};
+  }} else if (undInfo) {{
+    oiSpurts = {{ ts: '', quadCounts: {{ RR: 0, SR: 0, RS: 0, SS: 0 }}, ceFlowCount: 0, peFlowCount: 0, highlights: [], strikeTags: {{}}, underlying: undInfo }};
   }}
 
   const giftNifty = (rawGift && rawGift.data && rawGift.data.giftNifty) ? {{
