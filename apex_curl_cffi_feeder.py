@@ -83,8 +83,8 @@ def parse_nse_holiday_date(s: str) -> date | None:
 
 
 def http_json(url: str, data: dict | None = None, timeout: float = 35.0, retries: int = 3) -> dict:
-    body = json.dumps(data).encode("utf-8") if data is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
+    body = json.dumps(data, ensure_ascii=True).encode("utf-8") if data is not None else None
+    headers = {"Content-Type": "application/json; charset=utf-8"} if data is not None else {}
     last_err: Exception | None = None
     for attempt in range(retries):
         req = urllib.request.Request(url, data=body, headers=headers, method="POST" if data is not None else "GET")
