@@ -2,10 +2,13 @@ name: APEX Live NSE 30s Market Automation (curl_cffi)
 
 on:
   schedule:
-    # Mon-Fri Morning Session: 03:35 UTC = 09:05 IST (arms 09:05 -> streams 09:15-12:18 IST)
+    # Mon-Fri Morning Open + Backup: 03:35 UTC (09:05 IST) & 04:15 UTC (09:45 IST)
     - cron: '35 3 * * 1-5'
-    # Mon-Fri Afternoon Session: 06:40 UTC = 12:10 IST (streams 12:10-15:32 IST + EOD close + AUTO-OFF)
+    - cron: '15 4 * * 1-5'
+    # Mon-Fri Afternoon Handoff + Backup + EOD Guard: 06:40 UTC (12:10 IST), 07:15 UTC (12:45 IST), 08:55 UTC (14:25 IST)
     - cron: '40 6 * * 1-5'
+    - cron: '15 7 * * 1-5'
+    - cron: '55 8 * * 1-5'
   workflow_dispatch:
     inputs:
       mode:
@@ -24,7 +27,7 @@ jobs:
     timeout-minutes: 230
     concurrency:
       group: apex-live-stream
-      cancel-in-progress: true
+      cancel-in-progress: false
     env:
       APEX_WEBAPP_URL: ${{ secrets.APEX_WEBAPP_URL }}
       APEX_TOKEN: ${{ secrets.APEX_TOKEN }}
@@ -51,10 +54,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'test_once_force'
         run: python -u apex_curl_cffi_feeder.py --once --force
 
-      - name: Run Scheduled Morning Session (09:05-12:18 IST)
-        if: github.event.schedule == '35 3 * * 1-5'
-        run: python -u apex_curl_cffi_feeder.py --until-ist 12:18 --max-minutes 215 --exit-when-closed
+      - name: Run Scheduled Morning Session (09:05-12:15 IST)
+        if: github.event.schedule == '35 3 * * 1-5' || github.event.schedule == '15 4 * * 1-5'
+        run: python -u apex_curl_cffi_feeder.py --until-ist 12:15 --max-minutes 195 --exit-when-closed
 
       - name: Run Scheduled Afternoon Session + EOD Auto-OFF (12:10-15:33 IST)
-        if: github.event.schedule == '40 6 * * 1-5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'stream_market_hours')
+        if: github.event.schedule == '40 6 * * 1-5' || github.event.schedule == '15 7 * * 1-5' || github.event.schedule == '55 8 * * 1-5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'stream_market_hours')
         run: python -u apex_curl_cffi_feeder.py --until-ist 15:33 --max-minutes 215 --exit-when-closed
