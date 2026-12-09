@@ -50,8 +50,8 @@ jobs:
 
       - name: Run Scheduled Morning Session (09:05-12:18 IST)
         if: github.event.schedule == '35 3 * * 1-5'
-        run: python -u apex_curl_cffi_feeder.py --until-ist 12:18 --exit-when-closed
+        run: python -u apex_curl_cffi_feeder.py --until-ist 12:18 --max-minutes 200 --exit-when-closed
 
       - name: Run Scheduled Afternoon Session + EOD Auto-OFF (12:10-15:33 IST)
         if: github.event.schedule == '40 6 * * 1-5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'stream_market_hours')
-        run: python -u apex_curl_cffi_feeder.py --until-ist 15:33 --exit-when-closed
+        run: python -u apex_curl_cffi_feeder.py --until-ist 15:33 --max-minutes 200 --exit-when-closed

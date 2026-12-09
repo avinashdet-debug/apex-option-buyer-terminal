@@ -435,8 +435,8 @@ def load_config(args) -> dict:
         cfg["token"] = args.token.strip()
     if getattr(args, "interval", 0):
         cfg["interval"] = args.interval
-    cfg["webapp_url"] = os.environ.get("APEX_WEBAPP_URL", cfg.get("webapp_url", ""))
-    cfg["token"] = os.environ.get("APEX_TOKEN", cfg.get("token", ""))
+    cfg["webapp_url"] = str(os.environ.get("APEX_WEBAPP_URL", cfg.get("webapp_url", ""))).lstrip("\ufeff").strip()
+    cfg["token"] = str(os.environ.get("APEX_TOKEN", cfg.get("token", ""))).lstrip("\ufeff").strip()
     cfg.setdefault("interval", int(os.environ.get("APEX_INTERVAL", "30")))
     return cfg
 
@@ -503,6 +503,8 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
     token = cfg["token"]
     interval = max(10, int(cfg.get("interval", 30)))
     until_hm = parse_until_ist(getattr(args, "until_ist", "") or "")
+    max_minutes = int(getattr(args, "max_minutes", 0) or 0)
+    started_mono = time.monotonic()
     exit_when_closed = bool(getattr(args, "exit_when_closed", False))
     if not webapp_url or not token:
         raise RuntimeError("Missing webapp_url or token (set in bridge_config.json or APEX_WEBAPP_URL/APEX_TOKEN env vars).")
@@ -515,6 +517,9 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
     while True:
         now = now_ist()
         today = now.date()
+        if max_minutes > 0 and (time.monotonic() - started_mono) >= max_minutes * 60:
+            print(f"[{now.strftime('%H:%M:%S')} IST] Reached --max-minutes {max_minutes}; exiting cleanly.")
+            break
         if until_hm and (now.hour, now.minute) >= until_hm:
             print(f"[{now.strftime('%H:%M:%S')} IST] Reached --until-ist {until_hm[0]:02d}:{until_hm[1]:02d}; exiting cleanly.")
             break
@@ -612,8 +617,12 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
                 )
             else:
                 print(f"[{now_str} IST] GAS error: {res}")
+                if args.once:
+                    sys.exit(1)
         except Exception as err:
             print(f"[{now_str} IST] Cycle warning: {err}")
+            if args.once:
+                sys.exit(1)
 
         if args.once:
             break
@@ -634,6 +643,7 @@ def main():
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")), help="Relay HTTP port (default $PORT or 8080)")
     parser.add_argument("--proxy", default=os.environ.get("APEX_PROXY_URL", ""), help="Optional HTTP/SOCKS proxy URL")
     parser.add_argument("--until-ist", default="", help="Stop cleanly at IST HH:MM (for 2-part GitHub Actions coverage)")
+    parser.add_argument("--max-minutes", type=int, default=0, help="Graceful runtime limit in minutes")
     parser.add_argument("--exit-when-closed", action="store_true", help="Send standby heartbeat and exit if market closed/holiday")
     parser.add_argument("--smoke-test", action="store_true", help="Verify NSE curl_cffi live fetch without posting to Google Sheets")
     args = parser.parse_args()
