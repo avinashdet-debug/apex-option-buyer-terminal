@@ -151,7 +151,8 @@
     <div class="lbl">Top Buyer Contract Picks</div>
     <div id="pickCe" class="pick">CE #1: --</div>
     <div id="pickPe" class="pick">PE #1: --</div>
-    <div id="paperBox" class="sub" style="margin-top:6px;color:#cbd5e1">Paper: FLAT</div>
+    <div id="deepIntelBox" class="sub" style="margin-top:6px;color:#38bdf8">Deep NSE: --</div>
+    <div id="paperBox" class="sub" style="margin-top:4px;color:#cbd5e1">Paper: FLAT</div>
   </div>
 
   <div class="ctrl">
@@ -258,6 +259,12 @@
       const fmtPick = (p, lbl) => p ? (lbl + ' ' + p.strike + ' @ ₹' + p.ltp.toFixed(1) + ' | Δ ' + p.delta.toFixed(2) + ' | Γ/Θ ' + p.gammaThetaRatio.toFixed(1) + ' | ' + p.score + '/100') : (lbl + ': --');
       document.getElementById('pickCe').textContent = fmtPick(s.topCe, 'CE #1');
       document.getElementById('pickPe').textContent = fmtPick(s.topPe, 'PE #1');
+      const intelParts = [];
+      if (s.ivVsVwap != null) intelParts.push('IV-VWAP ' + (s.ivVsVwap >= 0 ? '+' : '') + Number(s.ivVsVwap).toFixed(2) + '%');
+      if (s.ffmcUpPct != null) intelParts.push('FFMC ' + Math.round(s.ffmcUpPct) + '%↑');
+      if (s.smartBias) intelParts.push('FII: ' + s.smartBias);
+      if (s.giftNifty && s.giftNifty !== '--') intelParts.push('GIFT ' + s.giftNifty);
+      document.getElementById('deepIntelBox').textContent = intelParts.length ? ('Deep NSE: ' + intelParts.join(' | ')) : 'Deep NSE: --';
       document.getElementById('paperBox').textContent = s.paper ? ('Paper: ' + s.paper.status + ' | ' + s.paper.contract + ' | MTM ₹' + Math.round(s.paper.mtmRs || 0)) : 'Paper: FLAT';
 
       if (s.config) {

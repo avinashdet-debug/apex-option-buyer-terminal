@@ -16,10 +16,13 @@ Runs completely headless with Chrome TLS/JA3/HTTP2 impersonation (curl_cffi):
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -38,6 +41,7 @@ except ImportError:
 IST = timezone(timedelta(hours=5, minutes=30))
 CONFIG_FILE = Path(__file__).with_name("bridge_config.json")
 HOLIDAY_CACHE_FILE = Path(__file__).with_name("nse_holidays_cache.json")
+SMART_MONEY_CACHE_FILE = Path(tempfile.gettempdir()) / "apex_smart_money_cache.json"
 
 FUT_INDEX_MAP = {
     "NIFTY": "nse50_fut",
@@ -45,6 +49,14 @@ FUT_INDEX_MAP = {
     "FINNIFTY": "finnifty_fut",
     "MIDCPNIFTY": "niftymidcap_fut",
     "NIFTYNXT50": "niftynxt50_fut",
+}
+
+INDEX_NAME_MAP = {
+    "NIFTY": "NIFTY 50",
+    "BANKNIFTY": "NIFTY BANK",
+    "FINNIFTY": "NIFTY FIN SERVICE",
+    "MIDCPNIFTY": "NIFTY MIDCAP SELECT",
+    "NIFTYNXT50": "NIFTY NEXT 50",
 }
 
 LOT_MAP = {
@@ -99,6 +111,406 @@ def http_json(url: str, data: dict | None = None, timeout: float = 35.0, retries
     raise last_err
 
 
+def _num(val, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _strike_key(k) -> str:
+    kv = _num(k, 0.0)
+    return str(int(kv)) if kv.is_integer() else f"{kv:.2f}".rstrip("0").rstrip(".")
+
+
+def _normalize_iv_pct(raw_val) -> float:
+    """Convert NSE decimal IV-VWAP/TWAP (e.g. 0.1361) to percentage points (13.61)."""
+    v = _num(raw_val, 0.0)
+    if v <= 0:
+        return 0.0
+    return v * 100.0 if v < 2.5 else v
+
+
+def _extract_option_greeks(raw_greeks: dict | None, target_strikes: set[str]) -> tuple[dict, dict]:
+    """Extract exchange IV-VWAP & 2nd-order Greeks for trimmed option-chain strikes."""
+    by_key: dict[str, dict] = {}
+    rows = (raw_greeks or {}).get("data") or []
+    spot = _num((raw_greeks or {}).get("underlyingValue"), 0.0)
+    atm_diffs: list[float] = []
+    atm_ce_iv, atm_ce_vwap, atm_pe_iv, atm_pe_vwap = 0.0, 0.0, 0.0, 0.0
+    atm_best_ce_dist, atm_best_pe_dist = float("inf"), float("inf")
+    net_vanna, net_charm = 0.0, 0.0
+
+    for row in rows:
+        k_val = _num(row.get("strikePrice"), 0.0)
+        k_str = _strike_key(k_val)
+        if target_strikes and k_str not in target_strikes:
+            continue
+        near_atm = spot > 0 and abs(k_val - spot) / spot <= 0.02
+
+        for side in ("CE", "PE"):
+            leg = row.get(side)
+            if not isinstance(leg, dict):
+                continue
+            iv = _num(leg.get("ogdIv"), 0.0)
+            iv_vwap = _normalize_iv_pct(leg.get("ogdIvVwap"))
+            twap_iv = _normalize_iv_pct(leg.get("ogdTwapIv"))
+            vanna = leg.get("ogdVanna")
+            charm = leg.get("ogdCharm")
+            zomma = leg.get("ogdZomma")
+            volga = leg.get("ogdVolga")
+            tgr = leg.get("ogdTgr")
+
+            entry: dict[str, float] = {}
+            if iv > 0:
+                entry["iv"] = round(iv, 2)
+            if iv_vwap > 0:
+                entry["ivVwap"] = round(iv_vwap, 2)
+            if twap_iv > 0:
+                entry["twapIv"] = round(twap_iv, 2)
+            if vanna is not None:
+                entry["vanna"] = round(_num(vanna), 6)
+            if charm is not None:
+                entry["charm"] = round(_num(charm), 6)
+            if zomma is not None:
+                entry["zomma"] = round(_num(zomma), 6)
+            if volga is not None:
+                entry["volga"] = round(_num(volga), 6)
+            if tgr is not None:
+                entry["tgr"] = round(_num(tgr), 1)
+            if entry:
+                by_key[f"{k_str}_{side}"] = entry
+
+            if near_atm:
+                if vanna is not None:
+                    net_vanna += _num(vanna) * (1.0 if side == "CE" else -1.0)
+                if charm is not None:
+                    net_charm += _num(charm) * (1.0 if side == "CE" else -1.0)
+                if iv > 0 and iv_vwap > 0:
+                    atm_diffs.append(iv - iv_vwap)
+                dist = abs(k_val - spot) if spot > 0 else 999999.0
+                if side == "CE" and iv > 0 and dist < atm_best_ce_dist:
+                    atm_best_ce_dist = dist
+                    atm_ce_iv, atm_ce_vwap = iv, iv_vwap
+                elif side == "PE" and iv > 0 and dist < atm_best_pe_dist:
+                    atm_best_pe_dist = dist
+                    atm_pe_iv, atm_pe_vwap = iv, iv_vwap
+
+    avg_spread = (sum(atm_diffs) / len(atm_diffs)) if atm_diffs else 0.0
+    summary = {
+        "ts": str((raw_greeks or {}).get("timestamp") or ""),
+        "atmCeIv": round(atm_ce_iv, 2),
+        "atmCeIvVwap": round(atm_ce_vwap, 2),
+        "atmPeIv": round(atm_pe_iv, 2),
+        "atmPeIvVwap": round(atm_pe_vwap, 2),
+        "ivVsVwap": round(avg_spread, 3),
+        "netVanna": round(net_vanna, 5),
+        "netCharm": round(net_charm, 5),
+    }
+    return by_key, summary
+
+
+def _extract_constituents(raw_mw: dict | None, index_label: str) -> dict | None:
+    """Summarize constituent advances/declines and FFMC-weighted thrust."""
+    payload = (raw_mw or {}).get("data")
+    if not isinstance(payload, dict):
+        return None
+    items = payload.get("data") or []
+    adu = payload.get("aduCount") or {}
+    stocks = [
+        r for r in items
+        if isinstance(r, dict)
+        and r.get("priority") != 1
+        and str(r.get("symbol") or "").upper() != index_label.upper()
+        and (r.get("series") is not None or r.get("ffmc"))
+    ]
+    if not stocks and not adu:
+        return None
+
+    sum_ffmc = 0.0
+    sum_ffmc_chg = 0.0
+    up_ffmc = 0.0
+    calc_adv, calc_dec, calc_unch = 0, 0, 0
+    drivers: list[tuple[float, dict]] = []
+
+    for s in stocks:
+        pchg = _num(s.get("pChange"), 0.0)
+        ffmc = _num(s.get("ffmc"), 0.0)
+        if pchg > 0:
+            calc_adv += 1
+        elif pchg < 0:
+            calc_dec += 1
+        else:
+            calc_unch += 1
+        w = ffmc if ffmc > 0 else 1.0
+        sum_ffmc += w
+        sum_ffmc_chg += w * pchg
+        if pchg > 0:
+            up_ffmc += w
+        drivers.append((
+            w * abs(pchg),
+            {"sym": str(s.get("symbol") or ""), "pChg": round(pchg, 2), "w": w},
+        ))
+
+    drivers.sort(key=lambda x: x[0], reverse=True)
+    top_drivers = [
+        {
+            "sym": d["sym"],
+            "pChg": d["pChg"],
+            "wtPct": round(100.0 * d["w"] / sum_ffmc, 1) if sum_ffmc > 0 else 0.0,
+        }
+        for _, d in drivers[:5]
+    ]
+
+    adv = int(adu.get("advances") if adu.get("advances") is not None else calc_adv)
+    dec = int(adu.get("declines") if adu.get("declines") is not None else calc_dec)
+    unch = int(adu.get("unchange") if adu.get("unchange") is not None else calc_unch)
+    return {
+        "index": index_label,
+        "timestamp": str(payload.get("timestamp") or ""),
+        "advances": adv,
+        "declines": dec,
+        "unchanged": unch,
+        "ffmcUpPct": round(100.0 * up_ffmc / sum_ffmc, 1) if sum_ffmc > 0 else 50.0,
+        "ffmcWeightedChgPct": round(sum_ffmc_chg / sum_ffmc, 3) if sum_ffmc > 0 else 0.0,
+        "topDrivers": top_drivers,
+    }
+
+
+def _extract_chart_metrics(raw_chart: dict | None) -> dict | None:
+    """Compute ORB-15m and 30s-resampled 5m/15m Efficiency Ratio from 1s NSE ticks."""
+    pts_raw = (raw_chart or {}).get("grapthData") or []
+    nm_pts = [
+        (int(p[0]), float(p[1]))
+        for p in pts_raw
+        if isinstance(p, (list, tuple)) and len(p) >= 2 and p[1] and (len(p) < 3 or p[2] == "NM")
+    ]
+    if len(nm_pts) < 2:
+        nm_pts = [
+            (int(p[0]), float(p[1]))
+            for p in pts_raw
+            if isinstance(p, (list, tuple)) and len(p) >= 2 and p[1]
+        ]
+    if len(nm_pts) < 2:
+        return None
+
+    first_ts, sess_open = nm_pts[0]
+    last_ts, curr_px = nm_pts[-1]
+    prices = [p[1] for p in nm_pts]
+    sess_high = max(prices)
+    sess_low = min(prices)
+
+    orb_cutoff = first_ts + 900_000
+    orb_prices = [p[1] for p in nm_pts if p[0] <= orb_cutoff]
+    orb_ready = (last_ts - first_ts) >= 900_000 and len(orb_prices) > 0
+    orb_high = max(orb_prices) if orb_prices else sess_high
+    orb_low = min(orb_prices) if orb_prices else sess_low
+
+    def _px_at_offset(ms_back: int) -> float:
+        target = last_ts - ms_back
+        best_px = nm_pts[0][1]
+        best_diff = float("inf")
+        for ts, px in nm_pts:
+            diff = abs(ts - target)
+            if diff < best_diff:
+                best_diff = diff
+                best_px = px
+            elif ts > target:
+                break
+        return best_px
+
+    d_spot_5m = curr_px - _px_at_offset(300_000)
+    d_spot_15m = curr_px - _px_at_offset(900_000)
+
+    def _window_er(ms_back: int) -> tuple[float, float, int]:
+        cutoff = last_ts - ms_back
+        bars: list[float] = []
+        last_bar_ts = -1
+        for ts, px in nm_pts:
+            if ts < cutoff:
+                continue
+            if last_bar_ts < 0 or (ts - last_bar_ts) >= 28_000:
+                bars.append(px)
+                last_bar_ts = ts
+        if not bars or bars[-1] != curr_px:
+            bars.append(curr_px)
+        if len(bars) < 2:
+            return 1.0, 0.0, len(bars)
+        path_len = sum(abs(bars[i] - bars[i - 1]) for i in range(1, len(bars)))
+        net_move = abs(bars[-1] - bars[0])
+        er = (net_move / path_len) if path_len > 0 else 1.0
+        return er, path_len, len(bars)
+
+    er15, path15, cnt15 = _window_er(960_000)
+    er5, path5, _ = _window_er(300_000)
+    return {
+        "sessionOpen": round(sess_open, 2),
+        "sessionHigh": round(sess_high, 2),
+        "sessionLow": round(sess_low, 2),
+        "orbReady": orb_ready,
+        "orb15High": round(orb_high, 2),
+        "orb15Low": round(orb_low, 2),
+        "dSpot5m": round(d_spot_5m, 2),
+        "dSpot15m": round(d_spot_15m, 2),
+        "er15m": round(er15, 4),
+        "path15m": round(path15, 2),
+        "pts15m": cnt15,
+        "er5m": round(er5, 4),
+        "path5m": round(path5, 2),
+        "isChoppy": cnt15 >= 6 and path15 >= 28 and er15 < 0.28,
+    }
+
+
+def _extract_oi_spurts(raw_contracts: dict | None, raw_underlyings: dict | None, symbol: str) -> dict | None:
+    """Summarize 4 OI-spurt quadrants (RR/SR/RS/SS) and underlying OI delta."""
+    groups = (raw_contracts or {}).get("data") or []
+    sym_strikes: dict[str, dict] = {}
+    quad_counts = {"RR": 0, "SR": 0, "RS": 0, "SS": 0}
+    ce_bull_cnt, pe_bull_cnt = 0, 0
+    highlights: list[str] = []
+
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        for _, items in grp.items():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                qtype = str(item.get("type") or "").upper()
+                if qtype in quad_counts:
+                    quad_counts[qtype] += 1
+                is_ce = str(item.get("optionType") or "").lower().startswith("c")
+                side = "CE" if is_ce else "PE"
+                if str(item.get("symbol") or "").upper() == symbol.upper():
+                    key = f"{_strike_key(item.get('strikePrice'))}_{side}"
+                    sym_strikes[key] = {
+                        "type": qtype,
+                        "chgOi": int(_num(item.get("changeInOI"))),
+                        "pChgOi": round(_num(item.get("pChangeInOI")), 1),
+                        "pChg": round(_num(item.get("pChange")), 1),
+                    }
+                    if len(highlights) < 6:
+                        highlights.append(f"{side}{_strike_key(item.get('strikePrice'))}:{qtype}")
+                    if side == "CE" and qtype in ("RR", "SR"):
+                        ce_bull_cnt += 1
+                    elif side == "PE" and qtype in ("RS", "SS"):
+                        ce_bull_cnt += 1
+                    elif side == "PE" and qtype in ("RR", "SR"):
+                        pe_bull_cnt += 1
+                    elif side == "CE" and qtype in ("RS", "SS"):
+                        pe_bull_cnt += 1
+
+    und_info = None
+    for u in (raw_underlyings or {}).get("data") or []:
+        if isinstance(u, dict) and str(u.get("symbol") or "").upper() == symbol.upper():
+            und_info = {
+                "latestOI": int(_num(u.get("latestOI"))),
+                "prevOI": int(_num(u.get("prevOI"))),
+                "changeInOI": int(_num(u.get("changeInOI"))),
+                "avgInOI": round(_num(u.get("avgInOI")), 2),
+                "volume": int(_num(u.get("volume"))),
+                "futValue": round(_num(u.get("futValue")), 1),
+                "optValue": round(_num(u.get("optValue")), 1),
+            }
+            break
+
+    if not sym_strikes and not und_info and sum(quad_counts.values()) == 0:
+        return None
+    return {
+        "ts": str((raw_contracts or {}).get("timestamp") or ""),
+        "quadCounts": quad_counts,
+        "ceFlowCount": ce_bull_cnt,
+        "peFlowCount": pe_bull_cnt,
+        "highlights": highlights,
+        "strikeTags": sym_strikes,
+        "underlying": und_info,
+    }
+
+
+def _extract_gift_nifty(raw_gift: dict | None) -> dict | None:
+    d = (raw_gift or {}).get("data")
+    if not isinstance(d, dict):
+        return None
+    gn = d.get("giftNifty") or {}
+    usd = d.get("usdInr") or {}
+    if not gn and not usd:
+        return None
+    return {
+        "lastprice": _num(gn.get("lastprice"), 0.0),
+        "daychange": _num(gn.get("daychange"), 0.0),
+        "perchange": _num(gn.get("perchange"), 0.0),
+        "timestmp": str(gn.get("timestmp") or ""),
+        "usdInr": str(usd.get("ltp") or ""),
+    }
+
+
+def _parse_participant_oi_csv(csv_text: str) -> dict | None:
+    lines = [ln for ln in csv_text.splitlines() if ln.strip()]
+    if len(lines) < 3:
+        return None
+    title_line = lines[0].strip().strip('"')
+    reader = csv.reader(io.StringIO("\n".join(lines[1:])))
+    rows = list(reader)
+    if len(rows) < 2:
+        return None
+    headers = [h.strip() for h in rows[0]]
+    col = {h: idx for idx, h in enumerate(headers)}
+    need = ("Client Type", "Future Index Long", "Future Index Short", "Option Index Call Long", "Option Index Put Long", "Option Index Call Short", "Option Index Put Short")
+    if not all(k in col for k in need):
+        return None
+
+    parts: dict[str, dict] = {}
+    for row in rows[1:]:
+        if not row:
+            continue
+        ct = row[col["Client Type"]].strip()
+        if ct not in ("Client", "DII", "FII", "Pro"):
+            continue
+        fl = int(_num(row[col["Future Index Long"]]))
+        fs = int(_num(row[col["Future Index Short"]]))
+        cl = int(_num(row[col["Option Index Call Long"]]))
+        cs = int(_num(row[col["Option Index Call Short"]]))
+        pl = int(_num(row[col["Option Index Put Long"]]))
+        ps = int(_num(row[col["Option Index Put Short"]]))
+        fsl = int(_num(row[col["Future Stock Long"]])) if "Future Stock Long" in col else 0
+        fss = int(_num(row[col["Future Stock Short"]])) if "Future Stock Short" in col else 0
+        parts[ct] = {
+            "futIdxNet": fl - fs,
+            "callNet": cl - cs,
+            "putNet": pl - ps,
+            "futStkNet": fsl - fss,
+        }
+    if not parts:
+        return None
+
+    fii_fut = parts.get("FII", {}).get("futIdxNet", 0)
+    fii_call = parts.get("FII", {}).get("callNet", 0)
+    fii_put = parts.get("FII", {}).get("putNet", 0)
+    pro_fut = parts.get("Pro", {}).get("futIdxNet", 0)
+    inst_bias_score = fii_fut + 0.5 * pro_fut + 0.35 * (fii_call - fii_put)
+    smart_bias = "BULLISH" if inst_bias_score > 15000 else "BEARISH" if inst_bias_score < -15000 else "HEDGED/NEUTRAL"
+    clean_as_of = title_line.split(" as on ")[-1] if " as on " in title_line else title_line
+    clean_as_of = clean_as_of.replace('"', "").strip(", \t")
+    return {
+        "asOf": clean_as_of,
+        "participants": parts,
+        "smartBias": smart_bias,
+    }
+
+
+def _parse_secban_csv(csv_text: str) -> list[str]:
+    bans: list[str] = []
+    for ln in csv_text.splitlines()[1:]:
+        parts = [p.strip() for p in ln.split(",") if p.strip()]
+        if len(parts) >= 2 and parts[1].isalpha():
+            bans.append(parts[1].upper())
+    return bans
+
+
 def _norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
@@ -137,6 +549,9 @@ class NseCurlClient:
         self.lock = threading.Lock()
         self.session = self._new_session()
         self.warmed_at = 0.0
+        self._smart_money_cache: dict | None = None
+        self._smart_money_at = 0.0
+        self._chart_cache: dict[str, tuple[float, dict]] = {}
 
     def _new_session(self):
         kwargs = {"impersonate": self.impersonate}
@@ -182,18 +597,106 @@ class NseCurlClient:
         self.session = self._new_session()
         self.warmed_at = 0.0
 
-    def get_json(self, path_or_url: str, timeout: float = 15.0) -> dict:
+    def get_text(self, path_or_url: str, timeout: float = 15.0, referer: str = "") -> str:
         url = path_or_url if path_or_url.startswith("http") else f"https://www.nseindia.in{path_or_url}"
+        hdrs = {"Referer": referer} if referer else {}
         with self.lock:
             self.warm()
-            resp = self.session.get(url, timeout=timeout)
-            if resp.status_code in (401, 403):
+            resp = self.session.get(url, headers=hdrs, timeout=timeout)
+            if resp.status_code in (401, 403) and url.startswith("https://www.nseindia.in"):
                 self.reset()
                 self.warm(force=True)
-                resp = self.session.get(url, timeout=timeout)
+                resp = self.session.get(url, headers=hdrs, timeout=timeout)
             if resp.status_code != 200:
                 raise RuntimeError(f"HTTP {resp.status_code} on {url}")
-            return resp.json()
+            return resp.text
+
+    def get_json(self, path_or_url: str, timeout: float = 15.0, referer: str = "") -> dict:
+        return json.loads(self.get_text(path_or_url, timeout=timeout, referer=referer))
+
+    def load_smart_money(self, symbol: str = "NIFTY", force_refresh: bool = False) -> dict:
+        now = now_ist()
+        today = now.date()
+        if not force_refresh and self._smart_money_cache and (time.time() - self._smart_money_at) < 1200:
+            cached = dict(self._smart_money_cache)
+            cached["inBan"] = symbol.upper() in (cached.get("banList") or [])
+            return cached
+
+        if not force_refresh and SMART_MONEY_CACHE_FILE.exists():
+            try:
+                disk = json.loads(SMART_MONEY_CACHE_FILE.read_text(encoding="utf-8"))
+                if disk.get("v") == 2 and (time.time() - _num(disk.get("fetchedAtEpoch"), 0.0)) < 1200:
+                    self._smart_money_cache = disk
+                    self._smart_money_at = time.time()
+                    out = dict(disk)
+                    out["inBan"] = symbol.upper() in (out.get("banList") or [])
+                    return out
+            except Exception:
+                pass
+
+        out: dict = {
+            "v": 2,
+            "fetchedAtEpoch": time.time(),
+            "fiiCashNet": 0.0,
+            "diiCashNet": 0.0,
+            "cashDate": "",
+            "participant": None,
+            "banList": [],
+            "inBan": False,
+        }
+
+        try:
+            fd = self.get_json("/api/fiidiiTradeReact", timeout=12.0, referer="https://www.nseindia.in/reports/fii-dii")
+            if isinstance(fd, list):
+                for item in fd:
+                    cat = str(item.get("category") or "").upper()
+                    net_v = _num(item.get("netValue"), 0.0)
+                    if "FII" in cat or "FPI" in cat:
+                        out["fiiCashNet"] = round(net_v, 2)
+                        out["cashDate"] = str(item.get("date") or out["cashDate"])
+                    elif "DII" in cat:
+                        out["diiCashNet"] = round(net_v, 2)
+                        out["cashDate"] = str(item.get("date") or out["cashDate"])
+        except Exception:
+            pass
+
+        for back_days in range(0, 6):
+            d_cand = today - timedelta(days=back_days)
+            if d_cand.weekday() >= 5:
+                continue
+            ds = d_cand.strftime("%d%m%Y")
+            try:
+                csv_txt = self.get_text(f"https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{ds}.csv", timeout=12.0)
+                parsed_p = _parse_participant_oi_csv(csv_txt)
+                if parsed_p:
+                    out["participant"] = parsed_p
+                    break
+            except Exception:
+                continue
+
+        # During trading hours (< 16:00 IST), enforce today's active ban list first; after close check tomorrow then today
+        ban_offsets = (1, 0, -1) if now.hour >= 16 else (0, -1, 1)
+        for off in ban_offsets:
+            d_cand = today + timedelta(days=off)
+            if d_cand.weekday() >= 5:
+                continue
+            ds = d_cand.strftime("%d%m%Y")
+            try:
+                ban_txt = self.get_text(f"https://nsearchives.nseindia.com/archives/fo/sec_ban/fo_secban_{ds}.csv", timeout=10.0)
+                bans = _parse_secban_csv(ban_txt)
+                out["banList"] = bans
+                break
+            except Exception:
+                continue
+
+        self._smart_money_cache = dict(out)
+        self._smart_money_at = time.time()
+        try:
+            SMART_MONEY_CACHE_FILE.write_text(json.dumps(out), encoding="utf-8")
+        except Exception:
+            pass
+        out["inBan"] = symbol.upper() in (out.get("banList") or [])
+        return out
 
     def load_holidays(self, force_refresh: bool = False) -> dict[date, str]:
         today = now_ist().date()
@@ -296,6 +799,96 @@ class NseCurlClient:
             best_i = min(range(len(sorted_rows)), key=lambda i: abs(float(sorted_rows[i].get("strikePrice") or 0) - spot))
             trimmed_rows = sorted_rows[max(0, best_i - 22) : min(len(sorted_rows), best_i + 23)]
 
+        target_strikes = {_strike_key(r.get("strikePrice")) for r in trimmed_rows if r.get("strikePrice") is not None}
+
+        # Deep NSE v14 Endpoints (each fault-isolated with crisp timeouts so 30s loop stays fast)
+        greek_lookup: dict = {}
+        greek_summary: dict = {}
+        try:
+            raw_greeks = self.get_json(
+                f"/api/NextApi/apiClient/OptionGreekApi?functionName=getOptionGreekTableData"
+                f"&symbol={urllib.parse.quote(sym)}&params=expiryDate={urllib.parse.quote(expiry)}",
+                timeout=10.0,
+                referer="https://www.nseindia.in/market-data/option-greek",
+            )
+            greek_lookup, greek_summary = _extract_option_greeks(raw_greeks, target_strikes)
+        except Exception as err:
+            print(f"[WARN] OptionGreekApi skipped: {err}")
+
+        idx_name = INDEX_NAME_MAP.get(sym, "NIFTY 50") if asset_type.strip().lower().startswith("ind") else "NIFTY 50"
+        constituents = None
+        try:
+            raw_mw = self.get_json(
+                f"/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol={urllib.parse.quote(idx_name)}",
+                timeout=8.0,
+                referer="https://www.nseindia.in/market-data/live-equity-market",
+            )
+            constituents = _extract_constituents(raw_mw, idx_name)
+            if not constituents and idx_name != "NIFTY 50":
+                raw_mw_n50 = self.get_json(
+                    "/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol=NIFTY%2050",
+                    timeout=8.0,
+                    referer="https://www.nseindia.in/market-data/live-equity-market",
+                )
+                constituents = _extract_constituents(raw_mw_n50, "NIFTY 50")
+        except Exception as err:
+            print(f"[WARN] marketWatchApi skipped: {err}")
+
+        chart_metrics = None
+        try:
+            chart_idx = INDEX_NAME_MAP.get(sym, "") if asset_type.strip().lower().startswith("ind") else ""
+            if chart_idx and chart_idx != "NIFTY MIDCAP SELECT":
+                cached_chart = self._chart_cache.get(chart_idx)
+                if cached_chart and (time.time() - cached_chart[0]) < 90.0:
+                    chart_metrics = dict(cached_chart[1])
+                else:
+                    raw_chart = self.get_json(
+                        f"/api/chart-databyindex-dynamic?index={urllib.parse.quote(chart_idx)}",
+                        timeout=12.0,
+                        referer="https://www.nseindia.in/",
+                    )
+                    cm_parsed = _extract_chart_metrics(raw_chart)
+                    del raw_chart
+                    if cm_parsed:
+                        cm_parsed["fetchedAtMs"] = int(time.time() * 1000)
+                        self._chart_cache[chart_idx] = (time.time(), cm_parsed)
+                        chart_metrics = dict(cm_parsed)
+        except Exception as err:
+            print(f"[WARN] chart-databyindex skipped: {err}")
+
+        oi_spurts = None
+        try:
+            raw_sp_c = self.get_json(
+                "/api/live-analysis-oi-spurts-contracts?type=option",
+                timeout=8.0,
+                referer="https://www.nseindia.in/market-data/oi-spurts",
+            )
+            raw_sp_u = self.get_json(
+                "/api/live-analysis-oi-spurts-underlyings",
+                timeout=8.0,
+                referer="https://www.nseindia.in/market-data/oi-spurts",
+            )
+            oi_spurts = _extract_oi_spurts(raw_sp_c, raw_sp_u, sym)
+        except Exception as err:
+            print(f"[WARN] oi-spurts skipped: {err}")
+
+        gift_nifty = None
+        try:
+            raw_gn = self.get_json(
+                "/api/NextApi/apiClient?functionName=getGiftNifty",
+                timeout=8.0,
+                referer="https://www.nseindia.in/",
+            )
+            gift_nifty = _extract_gift_nifty(raw_gn)
+        except Exception as err:
+            print(f"[WARN] getGiftNifty skipped: {err}")
+
+        smart_money = None
+        try:
+            smart_money = self.load_smart_money(sym)
+        except Exception as err:
+            print(f"[WARN] smartMoney skipped: {err}")
+
         option_chain = {
             "records": {
                 "timestamp": (raw_oc.get("records") or {}).get("timestamp"),
@@ -383,6 +976,13 @@ class NseCurlClient:
             "marketStatus": market_status,
             "futures": futures,
             "scanSummaries": scan_summaries,
+            "greekLookup": greek_lookup,
+            "greekSummary": greek_summary,
+            "constituents": constituents,
+            "chartMetrics": chart_metrics,
+            "oiSpurts": oi_spurts,
+            "giftNifty": gift_nifty,
+            "smartMoney": smart_money,
         }
 
 
@@ -658,9 +1258,18 @@ def main():
         b = nse.fetch_bundle("NIFTY", "Indices", "AUTO_NEAREST", ["NIFTY", "BANKNIFTY", "FINNIFTY"])
         hols = nse.load_holidays(force_refresh=True)
         oc = b["optionChain"]
+        cm = b.get("chartMetrics") or {}
+        cs = b.get("constituents") or {}
+        gs = b.get("greekSummary") or {}
+        sm = b.get("smartMoney") or {}
+        sp = b.get("oiSpurts") or {}
         print(
             f"[SMOKE-TEST OK] Symbol={b['symbol']} Expiry={b['expiry']} Spot={oc['records']['underlyingValue']} "
-            f"Rows={len(oc['filtered']['data'])} Scans={len(b['scanSummaries'])} Holidays={len(hols)}"
+            f"Rows={len(oc['filtered']['data'])} Scans={len(b['scanSummaries'])} Holidays={len(hols)} "
+            f"| Greeks={len(b.get('greekLookup') or {})} (IV-VWAP={gs.get('ivVsVwap')}) "
+            f"| Const={cs.get('advances')}/{cs.get('declines')} FFMC-Up={cs.get('ffmcUpPct')}% "
+            f"| ChartER15={cm.get('er15m')} ORB={cm.get('orb15Low')}-{cm.get('orb15High')} "
+            f"| Spurts={len(sp.get('strikeTags') or {})} FII-Cash={sm.get('fiiCashNet')}"
         )
         return
 
