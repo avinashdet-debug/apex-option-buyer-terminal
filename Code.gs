@@ -32,6 +32,7 @@ const PROP_KEYS = {
   FUT_BASE_OI: 'APEX_FUT_BASE_OI',
   EXPIRIES: 'APEX_AVAILABLE_EXPIRIES',
   LAST_WALLS: 'APEX_LAST_OI_WALLS',
+  SIGNAL_STREAK: 'APEX_SIGNAL_STREAK',
 };
 
 const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
@@ -1372,6 +1373,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   const dPcr5m = snap5m && snap5m.pcrOi ? pcrOi - snap5m.pcrOi : 0;
   const dPcr15m = snap15m && snap15m.pcrOi ? pcrOi - snap15m.pcrOi : dPcr5m;
   const dFutOi30s = prevSnap && futObj.oi > 0 && prevSnap.futOi > 0 ? futObj.oi - prevSnap.futOi : 0;
+  const chop = computeSpotChopMetrics_(history, spot);
 
   // 6-Pillar Option Buyer Conviction Scoring
   const conviction = computeConvictionEngine_({
@@ -1402,8 +1404,9 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     dNetChgOi5m: dNetChgOi5m,
     dNetChgOi15m: dNetChgOi15m,
     dFutOi30s: dFutOi30s,
-    atmCeIv: atmCe.impliedVolatility || fallbackCeIv,
-    atmPeIv: atmPe.impliedVolatility || fallbackPeIv,
+    atmCeIv: fallbackCeIv,
+    atmPeIv: fallbackPeIv,
+    chop: chop,
   });
 
   // Top 3 CE & Top 3 PE Best Contracts for Option Buyers
@@ -1414,7 +1417,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   props.setProperty(PROP_KEYS.CYCLE, String(cycle));
   const istNowStr = formatIstTime_(new Date());
 
-  // Paper Trading Engine (Auto 1-Lot Signal & Ratchet Exit + Anti-ShortBuild + MaxPain Vol-Crush Guard)
+  // Paper Trading Engine (2-Stage Ratchet + Chop ER + Persistence + Anti-ShortBuild + Vise/MaxPain Guard)
   const paperSummary = runPaperTradeEngine_(ss, cfg, props, {
     istNowStr: istNowStr,
     symbol: symbol,
@@ -1427,7 +1430,10 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     tteMinutes: tte.minutes,
     tteDays: tte.days,
     dSpot5m: dSpot5m,
+    atmStraddle: atmStraddle,
+    dStraddle5m: dStraddle5m,
     dStraddle15mPct: dStraddle15mPct,
+    chop: chop,
     lotSize: lotSize,
     conviction: conviction,
     picks: picks,
@@ -1868,6 +1874,9 @@ function computeConvictionEngine_(m) {
   let verdictBg = '#1e293b';
   let verdictFg = '#fde047';
 
+  const chopWallBreak = (m.callWall.strike > 0 && m.spot > m.callWall.strike) || (m.putWall.strike > 0 && m.spot < m.putWall.strike);
+  const chopBlocked = m.chop && m.chop.isChoppy && !chopWallBreak;
+
   if (topScore >= 76 && edge >= 14) {
     verdict = topSide === 'CE' ? '🔥 STRONG CE BUY' : '🔥 STRONG PE BUY';
     verdictBg = topSide === 'CE' ? '#065f46' : '#7f1d1d';
@@ -1882,6 +1891,12 @@ function computeConvictionEngine_(m) {
       (m.totalNetGex < 0 ? 'Short-Gamma Trend Fuel!' : 'Verify Wall Breakout') +
       ' | Basis ' +
       fmtSigned_(futBasis, 1);
+  } else if (chopBlocked && topScore < 82) {
+    verdict = '⚠️ CHOPPY WHIPSAW — WAIT';
+    verdictBg = '#78350f';
+    verdictFg = '#fef3c7';
+    verdictReason =
+      '15m Chop ER=' + m.chop.er15m.toFixed(2) + ' (' + Math.round(m.chop.path15m) + 'pt two-way whip). Wait for wall breakout!';
   } else if (topScore >= 63 && edge >= 9) {
     verdict = topSide === 'CE' ? '⚡ MOMENTUM CE SCALP' : '⚡ MOMENTUM PE SCALP';
     verdictBg = topSide === 'CE' ? '#047857' : '#991b1b';
@@ -1989,11 +2004,17 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     const pnlPct = openPos.entryAsk > 0 ? ((currBid - openPos.entryAsk) / openPos.entryAsk) * 100 : 0;
     const peakPct = openPos.entryAsk > 0 ? ((openPos.peakBid - openPos.entryAsk) / openPos.entryAsk) * 100 : 0;
 
-    // Ratchet SL: arms faster on 0DTE afternoon (+18% arm => 12% peak trail when TTE <= 180m; else +25% => 15% trail)
-    const armPct = state.tteMinutes <= 180 ? 18 : 25;
+    // 2-Stage Ratchet SL:
+    // Stage 1: +10% peak => Trap-Fail Breakeven Guard (-2% max scratch stops +11..15% fakeouts like T-003/T-004/T-006!)
+    // Stage 2: +18% (TTE<=180m) / +22% => Lock >= +3% profit floor & trail 12%/15% below peak
+    const armPct = state.tteMinutes <= 180 ? 18 : 22;
     const trailMult = state.tteMinutes <= 180 ? 0.88 : 0.85;
+    if (peakPct >= 10) {
+      openPos.ratchetSl = Math.max(openPos.ratchetSl || 0, Number((openPos.entryAsk * 0.98).toFixed(2)));
+    }
     if (peakPct >= armPct) {
-      openPos.ratchetSl = Math.max(openPos.ratchetSl || 0, Number((openPos.peakBid * trailMult).toFixed(2)));
+      const trailVal = Math.max(openPos.entryAsk * 1.03, openPos.peakBid * trailMult);
+      openPos.ratchetSl = Math.max(openPos.ratchetSl || 0, Number(trailVal.toFixed(2)));
     }
 
     const sideScore = openPos.side === 'CE' ? state.conviction.ceTotal : state.conviction.peTotal;
@@ -2037,7 +2058,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     }
   }
 
-  // 2. Look for new clean option buyer entry (Anti-ShortBuild + No Exhaustion Chase + Vise/MaxPain Guard)
+  // 2. Look for new clean option buyer entry (Chop ER + 2-Cycle Persistence + Multi-DTE Straddle Crush + Single-Wall Pin Guard)
   const nearMaxPainCrush =
     state.tteDays < 0.8 &&
     (state.dStraddle15mPct || 0) < -2.5 &&
@@ -2045,13 +2066,39 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     Math.abs(state.spot - state.maxPain) / state.spot < 0.0012;
   const hasWalls = state.callWall > 0 && state.putWall > 0;
   const wallSpan = hasWalls ? state.callWall - state.putWall : 9999;
-  const insideNarrowVise = wallSpan <= 100 && state.spot < state.callWall && state.spot > state.putWall;
-  const reqScore = (nearMaxPainCrush || insideNarrowVise) ? 82 : state.totalNetGex > 18000 ? cfg.entryThreshold + 5 : cfg.entryThreshold;
-  const reqEdge = (state.totalNetGex > 18000 || nearMaxPainCrush || insideNarrowVise) ? 18 : 14;
+  const singleWallPin = hasWalls && state.callWall === state.putWall && Math.abs(state.spot - state.callWall) <= 65;
+  const insideNarrowVise = (wallSpan > 0 && wallSpan <= 100 && state.spot < state.callWall && state.spot > state.putWall) || singleWallPin;
+  const sideCand = state.conviction.topSide;
+  const wallBreak =
+    sideCand === 'CE'
+      ? state.callWall > 0 && state.spot > state.callWall
+      : state.putWall > 0 && state.spot < state.putWall;
+  const choppyRegime = Boolean(state.chop && state.chop.isChoppy) && !wallBreak;
+  const straddleCrushing =
+    (state.dStraddle15mPct || 0) < -2.2 ||
+    (state.dStraddle5m || 0) < -Math.max(2.0, (state.atmStraddle || 0) * 0.025);
+  const tightChopFilter = nearMaxPainCrush || insideNarrowVise || choppyRegime || straddleCrushing;
+  const reqScore = tightChopFilter ? 84 : state.totalNetGex > 18000 ? cfg.entryThreshold + 5 : cfg.entryThreshold;
+  const reqEdge = state.totalNetGex > 18000 || tightChopFilter ? 18 : 14;
+
+  let persistCount = 0;
   if (state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge) {
-    const side = state.conviction.topSide;
+    let prevSig = null;
+    try {
+      const rawSig = props.getProperty(PROP_KEYS.SIGNAL_STREAK);
+      prevSig = rawSig ? JSON.parse(rawSig) : null;
+    } catch (e) {}
+    const withinWindow = prevSig && prevSig.side === sideCand && Date.now() - (prevSig.tsMs || 0) <= 150000;
+    persistCount = withinWindow ? (Number(prevSig.count) || 1) + 1 : 1;
+    props.setProperty(PROP_KEYS.SIGNAL_STREAK, JSON.stringify({ side: sideCand, count: persistCount, tsMs: Date.now() }));
+  } else {
+    props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
+  }
+
+  const confirmedSignal = persistCount >= 2 || wallBreak || state.conviction.topScore >= reqScore + 7;
+  if (state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge && confirmedSignal) {
+    const side = sideCand;
     const slopeOk = side === 'CE' ? (state.dSpot5m || 0) >= -5 : (state.dSpot5m || 0) <= 5;
-    const wallBreak = side === 'CE' ? (state.callWall > 0 && state.spot > state.callWall) : (state.putWall > 0 && state.spot < state.putWall);
     const notOverextended = wallBreak || (side === 'CE' ? (state.dSpot5m || 0) <= 32 : (state.dSpot5m || 0) >= -32);
     const wallClear =
       side === 'CE'
@@ -2071,6 +2118,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
           c.d30Ltp >= 0
       );
     if (slopeOk && notOverextended && wallClear && best) {
+      props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
       const entryAsk = best.ask > 0 ? best.ask : best.ltp;
       const nextRow = Math.max(4, paperSh.getLastRow() + 1);
       const tradeId = 'T-' + String(nextRow - 3).padStart(3, '0');
@@ -2722,6 +2770,33 @@ function findSnapshotAge_(history, ageMs) {
     }
   });
   return best;
+}
+
+function computeSpotChopMetrics_(history, currSpot) {
+  const cutoff = Date.now() - 960000;
+  const pts = [];
+  let lastTs = '';
+  (history || []).forEach((h) => {
+    if ((h.tsMs || 0) >= cutoff && h.spot > 0 && h.nseTimestamp !== lastTs) {
+      pts.push(Number(h.spot));
+      lastTs = h.nseTimestamp || '';
+    }
+  });
+  if (currSpot > 0 && (!pts.length || pts[pts.length - 1] !== currSpot)) {
+    pts.push(Number(currSpot));
+  }
+  if (pts.length < 2) return { er15m: 1, path15m: 0, isChoppy: false };
+  let pathLen = 0;
+  for (let i = 1; i < pts.length; i++) {
+    pathLen += Math.abs(pts[i] - pts[i - 1]);
+  }
+  const netMove = Math.abs(pts[pts.length - 1] - pts[0]);
+  const er15m = pathLen > 0 ? netMove / pathLen : 1;
+  return {
+    er15m: er15m,
+    path15m: pathLen,
+    isChoppy: pts.length >= 6 && pathLen >= 28 && er15m < 0.28,
+  };
 }
 
 function findClosestIndex_(arr, target) {
