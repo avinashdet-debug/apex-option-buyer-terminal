@@ -44,6 +44,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 CONFIG_FILE = Path(__file__).with_name("bridge_config.json")
 HOLIDAY_CACHE_FILE = Path(__file__).with_name("nse_holidays_cache.json")
 SMART_MONEY_CACHE_FILE = Path(tempfile.gettempdir()) / "apex_smart_money_cache.json"
+MKTLOTS_CACHE_FILE = Path(tempfile.gettempdir()) / "apex_mktlots_cache.json"
 
 FUT_INDEX_MAP = {
     "NIFTY": "nse50_fut",
@@ -352,6 +353,8 @@ def _extract_chart_metrics(raw_chart: dict | None) -> dict | None:
 
     er15, path15, cnt15 = _window_er(960_000)
     er5, path5, _ = _window_er(300_000)
+    spot_scale = (curr_px / 25000.0) if curr_px > 0 else 1.0
+    min_chop_path = 28.0 * spot_scale
     return {
         "sessionOpen": round(sess_open, 2),
         "sessionHigh": round(sess_high, 2),
@@ -366,7 +369,7 @@ def _extract_chart_metrics(raw_chart: dict | None) -> dict | None:
         "pts15m": cnt15,
         "er5m": round(er5, 4),
         "path5m": round(path5, 2),
-        "isChoppy": cnt15 >= 6 and path15 >= 28 and er15 < 0.28,
+        "isChoppy": cnt15 >= 6 and path15 >= min_chop_path and er15 < 0.28,
     }
 
 
@@ -536,6 +539,35 @@ def _parse_secban_csv(csv_text: str) -> list[str]:
     return bans
 
 
+def _parse_mktlots_csv(csv_text: str) -> dict[str, dict[str, int]]:
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    if len(rows) < 2:
+        return {}
+    headers = [c.strip().upper() for c in rows[0]]
+    sym_idx = headers.index("SYMBOL") if "SYMBOL" in headers else 1
+    out: dict[str, dict[str, int]] = {}
+    for row in rows[1:]:
+        if len(row) <= sym_idx:
+            continue
+        sym = row[sym_idx].strip().upper()
+        if not sym or sym in ("SYMBOL", "UNDERLYING"):
+            continue
+        entry: dict[str, int] = {}
+        for col_i in range(sym_idx + 1, len(row)):
+            if col_i >= len(headers):
+                break
+            col_name = headers[col_i]
+            val_s = row[col_i].strip()
+            if val_s.isdigit() and int(val_s) > 0:
+                lot_v = int(val_s)
+                entry[col_name] = lot_v
+                if "__DEFAULT__" not in entry:
+                    entry["__DEFAULT__"] = lot_v
+        if entry:
+            out[sym] = entry
+    return out
+
+
 def _atomic_write_text(path: Path, content: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
@@ -594,6 +626,8 @@ class NseCurlClient:
         self._smart_money_at = 0.0
         self._smart_money_ttl = 1200.0
         self._chart_cache: dict[str, tuple[float, dict]] = {}
+        self._mktlots_cache: dict[str, dict[str, int]] = {}
+        self._mktlots_at = 0.0
 
     def _new_session(self):
         kwargs = {"impersonate": self.impersonate}
@@ -764,6 +798,51 @@ class NseCurlClient:
                     pass
         out["inBan"] = symbol.upper() in (out.get("banList") or [])
         return out
+
+    def load_mktlots(self, force_refresh: bool = False) -> dict[str, dict[str, int]]:
+        if not force_refresh:
+            with self._cache_lock:
+                if self._mktlots_cache and (time.time() - self._mktlots_at) < 21600:
+                    return self._mktlots_cache
+                if MKTLOTS_CACHE_FILE.exists():
+                    try:
+                        disk = json.loads(MKTLOTS_CACHE_FILE.read_text(encoding="utf-8"))
+                        lots = disk.get("lots") or {}
+                        if lots and (time.time() - _num(disk.get("fetchedAtEpoch"), 0.0)) < 21600:
+                            self._mktlots_cache = lots
+                            self._mktlots_at = time.time()
+                            return self._mktlots_cache
+                    except Exception:
+                        pass
+        try:
+            txt = self._fetch_archive_text("/content/fo/fo_mktlots.csv", timeout=12.0)
+            lots = _parse_mktlots_csv(txt)
+            if lots:
+                with self._cache_lock:
+                    self._mktlots_cache = lots
+                    self._mktlots_at = time.time()
+                    try:
+                        _atomic_write_text(MKTLOTS_CACHE_FILE, json.dumps({"fetchedAtEpoch": time.time(), "lots": lots}))
+                    except Exception:
+                        pass
+                return lots
+        except Exception as err:
+            print(f"[WARN] fo_mktlots skipped: {err}")
+        return self._mktlots_cache
+
+    def lookup_lot_size(self, symbol: str, expiry: str = "") -> int:
+        sym = symbol.strip().upper()
+        lots_map = self.load_mktlots()
+        sym_lots = lots_map.get(sym)
+        if sym_lots:
+            parts = str(expiry or "").strip().split("-")
+            if len(parts) == 3:
+                mon_key = f"{parts[1][:3].upper()}-{parts[2][-2:]}"
+                if mon_key in sym_lots:
+                    return sym_lots[mon_key]
+            if "__DEFAULT__" in sym_lots:
+                return sym_lots["__DEFAULT__"]
+        return LOT_MAP.get(sym, 0)
 
     def load_holidays(self, force_refresh: bool = False) -> dict[date, str]:
         today = now_ist().date()
@@ -1042,6 +1121,7 @@ class NseCurlClient:
             "symbol": sym,
             "assetType": asset_type,
             "expiry": expiry,
+            "lotSize": self.lookup_lot_size(sym, expiry),
             "contractInfo": contract_info,
             "optionChain": option_chain,
             "allIndices": all_indices,
@@ -1147,6 +1227,7 @@ def serve_relay(nse: NseCurlClient, token: str, host: str, port: int):
                     holidays = nse.load_holidays()
                     bundle = nse.fetch_bundle(sym, asset_type, expiry_mode, scan_syms)
                     bundle["ok"] = True
+                    bundle["foHolidays"] = {d.isoformat(): desc for d, desc in holidays.items()}
                     bundle["nextHoliday"] = next_holiday_label(holidays, now_ist().date())
                     bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
                     self._send_json(200, bundle)
@@ -1281,6 +1362,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
             bundle = nse.fetch_bundle(symbol, asset_type, expiry_mode, scan_symbols)
             bundle["token"] = token
             bundle["source"] = "CURL-CFFI-30s"
+            bundle["foHolidays"] = {d.isoformat(): desc for d, desc in holidays.items()}
             bundle["nextHoliday"] = nex_hol
             bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
 

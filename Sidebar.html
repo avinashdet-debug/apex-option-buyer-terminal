@@ -241,7 +241,7 @@
           if (btn) btn.disabled = false;
           setMsg((err && err.message) || String(err), true);
         })
-        .runDirectGasRefresh();
+        .runDirectGasRefresh(true);
     }
 
     function saveCfg() {
@@ -292,7 +292,8 @@
       if (!s) return;
       const pill = document.getElementById('statusPill');
       const hasCycles = (Number(s.cycle) || 0) > 0;
-      const isClosed = s.isMarketOpen === false || String(s.statusLabel || '').toUpperCase().indexOf('OFF') >= 0 || String(s.statusLabel || '').toUpperCase() === 'CLOSED';
+      const stU = String(s.statusLabel || '').toUpperCase();
+      const isClosed = s.isMarketOpen === false || stU.indexOf('CLOSE') >= 0 || stU.indexOf('OFF') >= 0 || stU.indexOf('HALT') >= 0;
       pill.textContent = (s.statusLabel || s.source || 'IDLE') + ' #' + (s.cycle || 0);
       pill.className = 'pill' + (isClosed ? ' closed' : hasCycles ? ' live' : '');
 
@@ -364,6 +365,7 @@
           lastExpiriesKey = nextKey;
         }
         sel.value = desiredVal;
+        if (sel.value !== desiredVal) sel.value = 'AUTO_NEAREST';
       }
     }
 

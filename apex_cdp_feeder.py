@@ -52,7 +52,7 @@ class CdpClient:
         self.msg_id = 0
         self.session_id = None
 
-    def call(self, method: str, params: dict | None = None, session_id: str | None = None) -> dict:
+    def call(self, method: str, params: dict | None = None, session_id: str | None = None, timeout: float = 45.0) -> dict:
         self.msg_id += 1
         req_id = self.msg_id
         payload = {"id": req_id, "method": method, "params": params or {}}
@@ -60,7 +60,7 @@ class CdpClient:
             payload["sessionId"] = session_id
         self.ws.send(json.dumps(payload))
 
-        deadline = time.time() + 25.0
+        deadline = time.time() + max(5.0, float(timeout))
         while time.time() < deadline:
             raw = self.ws.recv()
             msg = json.loads(raw)
@@ -207,8 +207,8 @@ def next_holiday_label(holidays: dict[date, str], today: date) -> str:
 
 def next_trading_open_dt(holidays: dict[date, str], from_dt: datetime) -> datetime:
     cand_date = from_dt.date()
-    # If already past 09:15 today, start searching from tomorrow
-    if (from_dt.hour, from_dt.minute) >= (15, 31) or cand_date.weekday() >= 5 or cand_date in holidays:
+    # If already past 15:30:30 today, start searching from tomorrow
+    if (from_dt.hour, from_dt.minute, from_dt.second) >= (15, 30, 31) or cand_date.weekday() >= 5 or cand_date in holidays:
         cand_date = cand_date + timedelta(days=1)
     while cand_date.weekday() >= 5 or cand_date in holidays:
         cand_date = cand_date + timedelta(days=1)
@@ -238,11 +238,19 @@ def check_live_market_status(cdp: CdpClient) -> tuple[bool, str]:
 
 def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symbols: list[str]) -> str:
     fut_idx = FUT_INDEX_MAP.get(symbol, "")
+    idx_name_map = {
+        "NIFTY": "NIFTY 50",
+        "BANKNIFTY": "NIFTY BANK",
+        "FINNIFTY": "NIFTY FIN SERVICE",
+        "MIDCPNIFTY": "NIFTY MIDCAP SELECT",
+        "NIFTYNXT50": "NIFTY NEXT 50",
+    }
     cfg_json = json.dumps({
         "symbol": symbol,
         "assetType": asset_type,
         "expiryMode": expiry_mode,
         "futIdx": fut_idx,
+        "idxName": idx_name_map.get(symbol, "NIFTY 50") if asset_type.strip().lower().startswith("ind") else "NIFTY 50",
         "scanSymbols": [s for s in scan_symbols if s != symbol][:3],
     })
     return f"""
@@ -266,14 +274,25 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
                 '&symbol=' + encodeURIComponent(cfg.symbol) +
                 '&expiry=' + encodeURIComponent(expiry);
 
+  window.__apexChartCache = window.__apexChartCache || {{}};
+  const cachedChart = window.__apexChartCache[cfg.idxName];
+  const needChart = cfg.assetType.toLowerCase().startsWith('ind') && cfg.idxName !== 'NIFTY MIDCAP SELECT' && (!cachedChart || (Date.now() - cachedChart.at) > 90000);
+
   const tasks = [
     fetchJson(ocUrl),
     fetchJson('/api/allIndices').catch(() => null),
     fetchJson('/api/marketStatus').catch(() => null),
     cfg.futIdx ? fetchJson('/api/liveEquity-derivatives?index=' + encodeURIComponent(cfg.futIdx)).catch(() => null) : Promise.resolve(null),
+    fetchJson('/api/NextApi/apiClient/OptionGreekApi?functionName=getOptionGreekTableData&symbol=' + encodeURIComponent(cfg.symbol) + '&params=expiryDate=' + encodeURIComponent(expiry)).catch(() => null),
+    fetchJson('/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol=' + encodeURIComponent(cfg.idxName)).catch(() => null),
+    needChart ? fetchJson('/api/chart-databyindex-dynamic?index=' + encodeURIComponent(cfg.idxName)).catch(() => null) : Promise.resolve(null),
+    fetchJson('/api/live-analysis-oi-spurts-contracts?type=option').catch(() => null),
+    fetchJson('/api/live-analysis-oi-spurts-underlyings').catch(() => null),
+    fetchJson('/api/NextApi/apiClient?functionName=getGiftNifty').catch(() => null),
+    fetchJson('/api/fiidiiTradeReact').catch(() => null),
   ];
 
-  const [rawOc, rawIndices, marketStatus, futures] = await Promise.all(tasks);
+  const [rawOc, rawIndices, marketStatus, futures, rawGreeks, rawMw, rawChart, rawSpC, rawSpU, rawGift, rawFiiDii] = await Promise.all(tasks);
 
   const spot = Number((rawOc && rawOc.records && rawOc.records.underlyingValue) || 0);
   const fRows = (rawOc && rawOc.filtered && rawOc.filtered.data) || (rawOc && rawOc.records && rawOc.records.data) || [];
@@ -287,6 +306,178 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     }});
     trimmedRows = sorted.slice(Math.max(0, bestI - 22), Math.min(sorted.length, bestI + 23));
   }}
+  const targetStrikes = new Set(trimmedRows.map((r) => String(Number(r.strikePrice))));
+
+  // OptionGreekApi trimmed extraction
+  const greekLookup = {{}};
+  let greekSummary = null;
+  if (rawGreeks && Array.isArray(rawGreeks.data)) {{
+    const gSpot = Number(rawGreeks.underlyingValue || spot || 0);
+    const diffs = [];
+    let atmCeIv = 0, atmCeIvVwap = 0, atmPeIv = 0, atmPeIvVwap = 0, dCe = Infinity, dPe = Infinity, netVanna = 0, netCharm = 0;
+    const normIv = (v) => {{ const n = Number(v) || 0; return n > 0 && n < 2.5 ? n * 100 : n; }};
+    rawGreeks.data.forEach((row) => {{
+      const k = Number(row.strikePrice);
+      const kStr = String(k);
+      if (!targetStrikes.has(kStr)) return;
+      const nearAtm = gSpot > 0 && Math.abs(k - gSpot) / gSpot <= 0.02;
+      ['CE', 'PE'].forEach((side) => {{
+        const leg = row[side];
+        if (!leg) return;
+        const iv = Number(leg.ogdIv) || 0;
+        const ivVwap = normIv(leg.ogdIvVwap);
+        const twapIv = normIv(leg.ogdTwapIv);
+        const entry = {{}};
+        if (iv > 0) entry.iv = Number(iv.toFixed(2));
+        if (ivVwap > 0) entry.ivVwap = Number(ivVwap.toFixed(2));
+        if (twapIv > 0) entry.twapIv = Number(twapIv.toFixed(2));
+        if (leg.ogdVanna != null) entry.vanna = Number(Number(leg.ogdVanna).toFixed(6));
+        if (leg.ogdCharm != null) entry.charm = Number(Number(leg.ogdCharm).toFixed(6));
+        if (Object.keys(entry).length) greekLookup[kStr + '_' + side] = entry;
+        if (nearAtm) {{
+          const sgn = side === 'CE' ? 1 : -1;
+          if (leg.ogdVanna != null) netVanna += Number(leg.ogdVanna) * sgn;
+          if (leg.ogdCharm != null) netCharm += Number(leg.ogdCharm) * sgn;
+          if (iv > 0 && ivVwap > 0) diffs.push(iv - ivVwap);
+          const dist = gSpot > 0 ? Math.abs(k - gSpot) : 999999;
+          if (side === 'CE' && iv > 0 && dist < dCe) {{ dCe = dist; atmCeIv = iv; atmCeIvVwap = ivVwap; }}
+          if (side === 'PE' && iv > 0 && dist < dPe) {{ dPe = dist; atmPeIv = iv; atmPeIvVwap = ivVwap; }}
+        }}
+      }});
+    }});
+    greekSummary = {{
+      ts: rawGreeks.timestamp || '',
+      atmCeIv: Number(atmCeIv.toFixed(2)),
+      atmCeIvVwap: Number(atmCeIvVwap.toFixed(2)),
+      atmPeIv: Number(atmPeIv.toFixed(2)),
+      atmPeIvVwap: Number(atmPeIvVwap.toFixed(2)),
+      ivVsVwap: diffs.length ? Number((diffs.reduce((a, b) => a + b, 0) / diffs.length).toFixed(3)) : 0,
+      netVanna: Number(netVanna.toFixed(5)),
+      netCharm: Number(netCharm.toFixed(5)),
+    }};
+  }}
+
+  // Constituents + FFMC thrust
+  let constituents = null;
+  if (rawMw && rawMw.data && Array.isArray(rawMw.data.data)) {{
+    const p = rawMw.data;
+    const adu = p.aduCount || {{}};
+    const stocks = p.data.filter((r) => r && r.priority !== 1 && String(r.symbol || '').toUpperCase() !== cfg.idxName.toUpperCase() && (r.series != null || r.ffmc));
+    if (stocks.length || adu.advances != null) {{
+      let sumW = 0, sumWChg = 0, upW = 0, cA = 0, cD = 0, cU = 0;
+      const drivers = [];
+      stocks.forEach((s) => {{
+        const pc = Number(s.pChange) || 0;
+        const w = Number(s.ffmc) > 0 ? Number(s.ffmc) : 1;
+        if (pc > 0) cA++; else if (pc < 0) cD++; else cU++;
+        sumW += w; sumWChg += w * pc; if (pc > 0) upW += w;
+        drivers.push({{ impact: w * Math.abs(pc), sym: String(s.symbol || ''), pChg: Number(pc.toFixed(2)), w }});
+      }});
+      drivers.sort((a, b) => b.impact - a.impact);
+      constituents = {{
+        index: cfg.idxName,
+        timestamp: p.timestamp || '',
+        advances: Number(adu.advances != null ? adu.advances : cA),
+        declines: Number(adu.declines != null ? adu.declines : cD),
+        unchanged: Number(adu.unchange != null ? adu.unchange : cU),
+        ffmcUpPct: sumW > 0 ? Number((100 * upW / sumW).toFixed(1)) : 50,
+        ffmcWeightedChgPct: sumW > 0 ? Number((sumWChg / sumW).toFixed(3)) : 0,
+        topDrivers: drivers.slice(0, 5).map((d) => ({{ sym: d.sym, pChg: d.pChg, wtPct: sumW > 0 ? Number((100 * d.w / sumW).toFixed(1)) : 0 }})),
+      }};
+    }}
+  }}
+
+  // 1s Chart ORB & Chop Metrics
+  let chartMetrics = cachedChart ? cachedChart.data : null;
+  if (rawChart && Array.isArray(rawChart.grapthData)) {{
+    const nm = rawChart.grapthData.filter((pt) => Array.isArray(pt) && pt.length >= 2 && pt[1] && (pt.length < 3 || pt[2] === 'NM')).map((pt) => [Number(pt[0]), Number(pt[1])]);
+    if (nm.length >= 2) {{
+      const firstTs = nm[0][0], lastTs = nm[nm.length - 1][0], currPx = nm[nm.length - 1][1];
+      const orbPts = nm.filter((x) => x[0] <= firstTs + 900000).map((x) => x[1]);
+      const pxAt = (msBack) => {{
+        const tgt = lastTs - msBack; let bPx = nm[0][1], bDf = Infinity;
+        for (let i = 0; i < nm.length; i++) {{
+          const d = Math.abs(nm[i][0] - tgt);
+          if (d < bDf) {{ bDf = d; bPx = nm[i][1]; }} else if (nm[i][0] > tgt) break;
+        }}
+        return bPx;
+      }};
+      const winEr = (msBack) => {{
+        const cut = lastTs - msBack; const bars = []; let lt = -1;
+        for (let i = 0; i < nm.length; i++) {{
+          if (nm[i][0] < cut) continue;
+          if (lt < 0 || nm[i][0] - lt >= 28000) {{ bars.push(nm[i][1]); lt = nm[i][0]; }}
+        }}
+        if (!bars.length || bars[bars.length - 1] !== currPx) bars.push(currPx);
+        if (bars.length < 2) return [1, 0, bars.length];
+        let pLen = 0; for (let i = 1; i < bars.length; i++) pLen += Math.abs(bars[i] - bars[i - 1]);
+        const net = Math.abs(bars[bars.length - 1] - bars[0]);
+        return [pLen > 0 ? net / pLen : 1, pLen, bars.length];
+      }};
+      const [er15, path15, cnt15] = winEr(960000);
+      const minChopPath = 28 * (currPx > 0 ? currPx / 25000 : 1);
+      chartMetrics = {{
+        sessionOpen: nm[0][1],
+        orbReady: (lastTs - firstTs) >= 900000 && orbPts.length > 0,
+        orb15High: orbPts.length ? Math.max(...orbPts) : currPx,
+        orb15Low: orbPts.length ? Math.min(...orbPts) : currPx,
+        dSpot5m: Number((currPx - pxAt(300000)).toFixed(2)),
+        dSpot15m: Number((currPx - pxAt(900000)).toFixed(2)),
+        er15m: Number(er15.toFixed(4)),
+        path15m: Number(path15.toFixed(2)),
+        pts15m: cnt15,
+        isChoppy: cnt15 >= 6 && path15 >= minChopPath && er15 < 0.28,
+      }};
+      window.__apexChartCache[cfg.idxName] = {{ at: Date.now(), data: chartMetrics }};
+    }}
+  }}
+
+  // OI Spurts filtered by active expiry
+  let oiSpurts = null;
+  if (rawSpC && Array.isArray(rawSpC.data)) {{
+    const strikeTags = {{}}, quadCounts = {{ RR: 0, SR: 0, RS: 0, SS: 0 }}, highlights = [];
+    let ceFlowCount = 0, peFlowCount = 0;
+    const expLow = expiry.toLowerCase();
+    rawSpC.data.forEach((grp) => {{
+      if (!grp || typeof grp !== 'object') return;
+      Object.values(grp).forEach((arr) => {{
+        if (!Array.isArray(arr)) return;
+        arr.forEach((it) => {{
+          const qt = String(it.type || '').toUpperCase();
+          if (qt in quadCounts) quadCounts[qt]++;
+          const ot = String(it.optionType || '').trim().toLowerCase();
+          const side = ot.startsWith('c') ? 'CE' : ot.startsWith('p') ? 'PE' : '';
+          if (!side || String(it.symbol || '').toUpperCase() !== cfg.symbol) return;
+          const itExp = String(it.expiryDate || '').trim().toLowerCase();
+          if (expLow && itExp && itExp !== expLow) return;
+          const kStr = String(Number(it.strikePrice));
+          strikeTags[kStr + '_' + side] = {{ type: qt, chgOi: Number(it.changeInOI) || 0 }};
+          if (highlights.length < 6) highlights.push(side + kStr + ':' + qt);
+          if ((side === 'CE' && (qt === 'RR' || qt === 'SR')) || (side === 'PE' && (qt === 'RS' || qt === 'SS'))) ceFlowCount++;
+          else if ((side === 'PE' && (qt === 'RR' || qt === 'SR')) || (side === 'CE' && (qt === 'RS' || qt === 'SS'))) peFlowCount++;
+        }});
+      }});
+    }});
+    oiSpurts = {{ ts: rawSpC.timestamp || '', quadCounts, ceFlowCount, peFlowCount, highlights, strikeTags }};
+  }}
+
+  const giftNifty = (rawGift && rawGift.data && rawGift.data.giftNifty) ? {{
+    lastprice: Number(rawGift.data.giftNifty.lastprice) || 0,
+    daychange: Number(rawGift.data.giftNifty.daychange) || 0,
+    perchange: Number(rawGift.data.giftNifty.perchange) || 0,
+  }} : null;
+
+  let smartMoney = null;
+  if (Array.isArray(rawFiiDii)) {{
+    let fiiCashNet = 0, diiCashNet = 0, cashDate = '';
+    rawFiiDii.forEach((it) => {{
+      const cat = String(it.category || '').toUpperCase();
+      if (cat.includes('FII') || cat.includes('FPI')) {{ fiiCashNet = Number(it.netValue) || 0; cashDate = it.date || cashDate; }}
+      else if (cat.includes('DII')) {{ diiCashNet = Number(it.netValue) || 0; cashDate = it.date || cashDate; }}
+    }});
+    smartMoney = {{ fiiCashNet, diiCashNet, cashDate, banList: [], inBan: false }};
+  }}
+
   const optionChain = {{
     records: {{
       timestamp: rawOc && rawOc.records && rawOc.records.timestamp,
@@ -308,8 +499,32 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     data: (rawIndices.data || []).filter((r) => keepIdx.has(String(r.index || r.indexSymbol || '').toUpperCase())),
   }} : null;
 
+  const erf = (x) => {{
+    const sgn = x >= 0 ? 1 : -1;
+    const ax = Math.abs(x), t = 1 / (1 + 0.3275911 * ax);
+    const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+    return sgn * y;
+  }};
+  const ncdf = (x) => 0.5 * (1 + erf(x / Math.SQRT2));
+  const bsmPx = (side, s, k, t, sig) => {{
+    const st = Math.sqrt(t), d1 = (Math.log(s / k) + 0.5 * sig * sig * t) / (sig * st), d2 = d1 - sig * st;
+    return side === 'CE' ? s * ncdf(d1) - k * ncdf(d2) : k * ncdf(-d2) - s * ncdf(-d1);
+  }};
+  const solveAtmIv = (side, px, s, k, t, fb) => {{
+    if (px <= 0 || s <= 0 || k <= 0 || t <= 0) return fb;
+    const intr = side === 'CE' ? Math.max(0, s - k) : Math.max(0, k - s);
+    if (px <= intr + 0.3) return fb;
+    let lo = 0.02, hi = 2.0;
+    if (px < bsmPx(side, s, k, t, lo) || px > bsmPx(side, s, k, t, hi)) return fb;
+    for (let i = 0; i < 14; i++) {{
+      const mid = 0.5 * (lo + hi);
+      if (bsmPx(side, s, k, t, mid) < px) lo = mid; else hi = mid;
+    }}
+    return 0.5 * (lo + hi);
+  }};
+
   const scanSummaries = [];
-  const lotMap = {{ NIFTY: 65, BANKNIFTY: 30, FINNIFTY: 60, MIDCPNIFTY: 120, NIFTYNXT50: 25 }};
+  const lotMap = {{ NIFTY: 65, BANKNIFTY: 30, FINNIFTY: 60, MIDCPNIFTY: 120, NIFTYNXT50: 25, NIFTYFPI: 1100 }};
   for (const sym of cfg.scanSymbols) {{
     try {{
       const ci = await fetchJson('/api/option-chain-contract-info?symbol=' + encodeURIComponent(sym));
@@ -328,23 +543,28 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         const expUtc = Date.UTC(parseInt(expParts[2], 10), months[expParts[1].toLowerCase()] || 0, parseInt(expParts[0], 10), 15, 30, 0) - 5.5 * 3600000;
         yrs = Math.max(5, (expUtc - Date.now()) / 60000) / (365 * 24 * 60);
       }}
+      const rowsS = (oc.filtered && oc.filtered.data) || [];
+      let atmRow = {{}}, bestKDiff = Infinity;
+      rowsS.forEach((r) => {{ const d = Math.abs(Number(r.strikePrice || 0) - sSpot); if (d < bestKDiff) {{ bestKDiff = d; atmRow = r; }} }});
+      const atmK = Number(atmRow.strikePrice || sSpot || 0);
+      const cLp = Number((atmRow.CE && atmRow.CE.lastPrice) || 0), pLp = Number((atmRow.PE && atmRow.PE.lastPrice) || 0);
+      const sEff = (cLp > 0 && pLp > 0) ? (atmK + cLp - pLp) : sSpot;
+      const atmIv = solveAtmIv('CE', cLp, sEff, atmK, yrs, Math.max(Number((atmRow.CE && atmRow.CE.impliedVolatility) || 14) / 100, 0.10));
+
       let ceChg = 0, peChg = 0, netGex = 0;
-      ((oc.filtered && oc.filtered.data) || []).forEach((r) => {{
+      const st = Math.sqrt(yrs);
+      rowsS.forEach((r) => {{
         const k = Number(r.strikePrice || 0);
-        const calcG = (leg) => {{
-          const iv = Number((leg && leg.impliedVolatility) || 14) / 100;
-          if (!sSpot || !k || iv <= 0.005) return 0;
-          const st = Math.sqrt(yrs);
-          const d1 = (Math.log(sSpot / k) + 0.5 * iv * iv * yrs) / (iv * st);
-          return Math.exp(-0.5 * d1 * d1) / (Math.sqrt(2 * Math.PI) * sSpot * iv * st);
-        }};
+        if (!(sEff > 0 && k > 0 && Math.abs(k - sEff) / sEff <= 0.035)) return;
+        const d1 = (Math.log(sEff / k) + 0.5 * atmIv * atmIv * yrs) / (atmIv * st);
+        const gamma = Math.exp(-0.5 * d1 * d1) / (Math.sqrt(2 * Math.PI) * sEff * atmIv * st);
         if (r.CE) {{
           ceChg += Number(r.CE.changeinOpenInterest || 0);
-          netGex += (Number(r.CE.openInterest || 0) * lotSz * calcG(r.CE) * sSpot * sSpot * 0.01) / 1e7;
+          netGex += (Number(r.CE.openInterest || 0) * lotSz * gamma * sEff * sEff * 0.01) / 1e7;
         }}
         if (r.PE) {{
           peChg += Number(r.PE.changeinOpenInterest || 0);
-          netGex -= (Number(r.PE.openInterest || 0) * lotSz * calcG(r.PE) * sSpot * sSpot * 0.01) / 1e7;
+          netGex -= (Number(r.PE.openInterest || 0) * lotSz * gamma * sEff * sEff * 0.01) / 1e7;
         }}
       }});
       const bias = peChg > ceChg * 1.15 ? 'BULLISH (PE WRITERS)' : ceChg > peChg * 1.15 ? 'BEARISH (CE WRITERS)' : 'BALANCED';
@@ -362,6 +582,13 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     marketStatus: marketStatus,
     futures: futures,
     scanSummaries: scanSummaries,
+    greekLookup: greekLookup,
+    greekSummary: greekSummary,
+    constituents: constituents,
+    chartMetrics: chartMetrics,
+    oiSpurts: oiSpurts,
+    giftNifty: giftNifty,
+    smartMoney: smartMoney,
   }};
 }})()
 """
@@ -491,11 +718,12 @@ def main():
                         print(f"[SCHEDULER] Special trading session detected ({mkt_msg}) — AUTO ON!")
                         should_stream = True
 
+            eod_attempt = False
             if not should_stream:
                 # Handle EOD final close snapshot once right after 15:30:30 IST
                 if not is_weekend and not holiday_desc and (15, 30, 31) <= hhmmss <= (15, 33, 0) and eod_final_sent_day != today:
                     print(f"[{now.strftime('%H:%M:%S')} IST] Capturing final EOD closing snapshot before auto-OFF...")
-                    eod_final_sent_day = today
+                    eod_attempt = True
                     should_stream = True
                 else:
                     # Auto-OFF standby mode
@@ -561,13 +789,19 @@ def main():
                     else:
                         raise CdpTransportError(err_txt) from cdp_err
 
+                if not isinstance(bundle, dict):
+                    raise RuntimeError("CDP JS evaluation returned empty/null bundle")
+
                 bundle["token"] = token
                 bundle["source"] = "CHROME-CDP-30s"
+                bundle["foHolidays"] = {d.isoformat(): desc for d, desc in holidays.items()}
                 bundle["nextHoliday"] = nex_hol
                 bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
 
                 res = http_json(webapp_url, data=bundle, timeout=40)
                 if res.get("ok"):
+                    if eod_attempt:
+                        eod_final_sent_day = today
                     print(
                         f"[{now_str} IST] Cycle #{res.get('cycle')} | {res.get('symbol')} {res.get('expiry')} "
                         f"| Spot={res.get('spot')} | CE={res.get('ceScore')} PE={res.get('peScore')} "
