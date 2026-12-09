@@ -42,7 +42,7 @@ const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
 const DEFAULT_LOT_SIZES = {
   NIFTY: 65,
   BANKNIFTY: 30,
-  FINNIFTY: 65,
+  FINNIFTY: 60,
   MIDCPNIFTY: 120,
   NIFTYNXT50: 25,
   NIFTYFPI: 50,
@@ -934,6 +934,19 @@ function handleStatusHeartbeat_(body) {
   if (cfgSh && body.scheduleText) {
     cfgSh.getRange('B19').setValue(String(body.scheduleText));
   }
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const rawLast = props.getProperty(PROP_KEYS.LAST_STATE);
+    const parsedLast = rawLast ? JSON.parse(rawLast) : { ok: true, cycle: Number(props.getProperty(PROP_KEYS.CYCLE)) || 0, ceScore: 50, peScore: 50 };
+    parsedLast.statusLabel = String(body.statusLabel || 'SLEEPING (OFF)');
+    parsedLast.isMarketOpen = false;
+    parsedLast.verdict = String(body.bannerTitle || '🌙 MARKET CLOSED — AUTO-OFF');
+    parsedLast.verdictReason = String(body.message || 'Auto-resumes at next NSE session open.');
+    parsedLast.verdictTone = 'neutral';
+    parsedLast.istNowStr = istNowStr;
+    parsedLast.source = String(body.source || 'AUTO-SCHEDULER');
+    props.setProperty(PROP_KEYS.LAST_STATE, JSON.stringify(parsedLast));
+  } catch (stErr) {}
   SpreadsheetApp.flush();
   return { ok: true, heartbeat: true, istNowStr: istNowStr };
 }
@@ -1040,12 +1053,15 @@ function fetchFromCurlRelay_(cfg) {
   const url =
     cfg.cloudRelayUrl.replace(/\/+$/, '') +
     sep +
-    'token=' + encodeURIComponent(cfg.token) +
-    '&symbol=' + encodeURIComponent(cfg.symbol) +
+    'symbol=' + encodeURIComponent(cfg.symbol) +
     '&assetType=' + encodeURIComponent(cfg.assetType) +
     '&expiryMode=' + encodeURIComponent(cfg.expiryMode) +
     '&scan=' + encodeURIComponent((cfg.scanSymbols || []).join(','));
-  const resp = UrlFetchApp.fetch(url, { method: 'get', muteHttpExceptions: true });
+  const resp = UrlFetchApp.fetch(url, {
+    method: 'get',
+    headers: { 'X-Apex-Token': cfg.token },
+    muteHttpExceptions: true,
+  });
   if (resp.getResponseCode() !== 200) {
     throw new Error('Cloud Relay HTTP ' + resp.getResponseCode() + ': ' + resp.getContentText().slice(0, 140));
   }
@@ -1941,6 +1957,7 @@ function computeConvictionEngine_(m) {
   let verdictReason = 'No decisive directional imbalance yet. Monitor 30s squeeze & wall breaks.' + (m.chop ? ' (15m ER=' + m.chop.er15m.toFixed(2) + ')' : '');
   let verdictBg = '#1e293b';
   let verdictFg = '#fde047';
+  let verdictTone = 'neutral';
 
   const chopWallBreak = (m.callWall.strike > 0 && m.spot > m.callWall.strike) || (m.putWall.strike > 0 && m.spot < m.putWall.strike);
   const chopBlocked = m.chop && m.chop.isChoppy && !chopWallBreak;
@@ -1949,11 +1966,13 @@ function computeConvictionEngine_(m) {
     verdict = '🚫 F&O BAN — AVOID BUYING';
     verdictBg = '#7f1d1d';
     verdictFg = '#fecaca';
+    verdictTone = 'ban';
     verdictReason = 'NSE F&O Security Ban active on this symbol. Fresh option buying disabled.';
   } else if (topScore >= 76 && edge >= 14) {
     verdict = topSide === 'CE' ? '🔥 STRONG CE BUY' : '🔥 STRONG PE BUY';
     verdictBg = topSide === 'CE' ? '#065f46' : '#7f1d1d';
     verdictFg = '#ffffff';
+    verdictTone = topSide === 'CE' ? 'ce' : 'pe';
     verdictReason =
       topSide +
       ' Score ' +
@@ -1969,17 +1988,20 @@ function computeConvictionEngine_(m) {
     verdict = '⚠️ CHOPPY WHIPSAW — WAIT';
     verdictBg = '#78350f';
     verdictFg = '#fef3c7';
+    verdictTone = 'warn';
     verdictReason =
       '15m Chop ER=' + m.chop.er15m.toFixed(2) + ' (' + Math.round(m.chop.path15m) + 'pt two-way whip). Wait for wall breakout!';
   } else if (topScore >= 63 && edge >= 9) {
     verdict = topSide === 'CE' ? '⚡ MOMENTUM CE SCALP' : '⚡ MOMENTUM PE SCALP';
     verdictBg = topSide === 'CE' ? '#047857' : '#991b1b';
     verdictFg = '#f8fafc';
+    verdictTone = topSide === 'CE' ? 'ce' : 'pe';
     verdictReason = 'Tactical ' + topSide + ' momentum (' + topScore + '/100). Trail strictly; avoid holding through flat theta.';
   } else if (m.totalNetGex > 12000 && m.dStraddle30s <= 0 && ceTotal < 60 && peTotal < 60) {
     verdict = '⚠️ THETA TRAP / RANGE PIN';
     verdictBg = '#78350f';
     verdictFg = '#fef3c7';
+    verdictTone = 'warn';
     verdictReason = 'Dealers Long Gamma (+' + m.totalNetGex.toFixed(1) + 'Cr) pinning near Max Pain ' + m.maxPain + '. Protect capital!';
   }
 
@@ -1993,6 +2015,7 @@ function computeConvictionEngine_(m) {
     verdictReason: verdictReason,
     verdictBg: verdictBg,
     verdictFg: verdictFg,
+    verdictTone: verdictTone,
     pillars: pillars,
   };
 }
@@ -3064,6 +3087,9 @@ function buildUiStateSummary_(ctx) {
     peScore: ctx.conviction.peTotal,
     verdict: ctx.conviction.verdict,
     verdictReason: ctx.conviction.verdictReason,
+    verdictTone: ctx.conviction.verdictTone || 'neutral',
+    statusLabel: ctx.mktInfo.marketStatus || 'LIVE',
+    isMarketOpen: String(ctx.mktInfo.marketStatus || '').toUpperCase() !== 'CLOSED',
     giftNifty: ctx.mktInfo.giftNifty || '--',
     ivVsVwap: ctx.greekSummary ? ctx.greekSummary.ivVsVwap : null,
     ffmcUpPct: ctx.indicesInfo.breadth.ffmcUpPct,

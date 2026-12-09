@@ -309,7 +309,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   }} : null;
 
   const scanSummaries = [];
-  const lotMap = {{ NIFTY: 65, BANKNIFTY: 30, FINNIFTY: 65, MIDCPNIFTY: 120, NIFTYNXT50: 25 }};
+  const lotMap = {{ NIFTY: 65, BANKNIFTY: 30, FINNIFTY: 60, MIDCPNIFTY: 120, NIFTYNXT50: 25 }};
   for (const sym of cfg.scanSymbols) {{
     try {{
       const ci = await fetchJson('/api/option-chain-contract-info?symbol=' + encodeURIComponent(sym));
