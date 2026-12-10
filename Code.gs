@@ -34,6 +34,10 @@ const PROP_KEYS = {
   LAST_WALLS: 'APEX_LAST_OI_WALLS',
   SIGNAL_STREAK: 'APEX_SIGNAL_STREAK',
   HOLIDAYS_MAP: 'APEX_FO_HOLIDAYS_MAP',
+  GH_PAT: 'APEX_GH_PAT',
+  GH_REPO: 'APEX_GH_REPO',
+  GH_WAKE_MS: 'APEX_GH_WAKE_MS',
+  LAYOUT_VER: 'APEX_LAYOUT_VER',
 };
 
 const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
@@ -102,11 +106,46 @@ function onOpen() {
     .addSeparator()
     .addItem('⏱️ Enable 1-Min Background Trigger', 'enableBackgroundTrigger')
     .addItem('🛑 Disable Background Trigger', 'disableBackgroundTrigger')
+    .addItem('☁️ Setup GitHub Cloud Auto-Wake', 'configureCloudAutoWakeDialog')
     .addSeparator()
     .addItem('🔑 Show Feeder Bridge Config', 'showBridgeInfoDialog')
     .addItem('🎨 Refresh Charts & Column Layout (Keep Data)', 'upgradeTerminalVisuals')
     .addItem('♻️ Initialize / Rebuild All Sheets', 'initializeTerminal')
     .addToUi();
+}
+
+function configureGitHubAutoWake(pat, repoSlug) {
+  const props = PropertiesService.getScriptProperties();
+  const cleanPat = String(pat || '').trim();
+  if (cleanPat) {
+    props.setProperty(PROP_KEYS.GH_PAT, cleanPat);
+  }
+  const cleanRepo = String(repoSlug || 'avinashdet-debug/apex-option-buyer-terminal').trim();
+  if (cleanRepo) {
+    props.setProperty(PROP_KEYS.GH_REPO, cleanRepo);
+  }
+  props.deleteProperty(PROP_KEYS.GH_WAKE_MS);
+  enableBackgroundTrigger(true);
+  return { ok: true, hasPat: Boolean(props.getProperty(PROP_KEYS.GH_PAT)), repo: cleanRepo };
+}
+
+function configureCloudAutoWakeDialog() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const currRepo = props.getProperty(PROP_KEYS.GH_REPO) || 'avinashdet-debug/apex-option-buyer-terminal';
+  const resp = ui.prompt(
+    'Setup GitHub Cloud Auto-Wake',
+    'Enter GitHub Classic PAT (with repo + workflow scopes) to let Google Apps Script auto-start the GitHub Actions live feeder every market morning at 09:05 IST (repo: ' + currRepo + '):',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (resp.getSelectedButton() !== ui.Button.OK) return;
+  const pat = String(resp.getResponseText() || '').trim();
+  if (!pat) {
+    ui.alert('No token entered. Existing settings unchanged.');
+    return;
+  }
+  configureGitHubAutoWake(pat, currRepo);
+  ui.alert('GitHub Cloud Auto-Wake configured and 1-Minute Trigger enabled!');
 }
 
 function runManualRefresh() {
@@ -497,8 +536,11 @@ function buildRadarSheet_(sh) {
   }
   sh.getRange(31, 1, 21, 7).setValues(seedRows);
 
-  sh.setColumnWidths(1, 11, 95);
-  sh.setColumnWidth(12, 240);
+  sh.setColumnWidths(1, 11, 110);
+  sh.setColumnWidth(1, 205);
+  sh.setColumnWidth(8, 112);
+  sh.setColumnWidth(11, 195);
+  sh.setColumnWidth(12, 265);
   sh.setFrozenRows(1);
 }
 
@@ -788,9 +830,10 @@ function upgradeTerminalVisuals() {
     chain.setColumnWidth(33, 125);
   }
   if (radar) {
-    radar.setColumnWidth(1, 185);
+    radar.setColumnWidth(1, 205);
+    radar.setColumnWidths(2, 4, 115);
     radar.setColumnWidth(8, 112);
-    radar.setColumnWidth(11, 115);
+    radar.setColumnWidth(11, 195);
     radar.setColumnWidth(12, 265);
   }
   if (paper) {
@@ -994,20 +1037,69 @@ function evaluateCloudScheduleIst_(nowDate) {
   const holidayDesc = holMap[ymd] || '';
   const upcoming = Object.keys(holMap).sort().find((k) => k >= ymd);
   const nextHoliday = upcoming ? upcoming + ' (' + holMap[upcoming] + ')' : 'None listed';
+  const ghWakeWindow = !holidayDesc && !isWeekend && hhmmss >= 90500 && hhmmss <= 152500;
 
   if (holidayDesc) {
-    return { open: false, eodWindow: false, stateKey: 'HOL:' + ymd, statusLabel: 'HOLIDAY OFF', bannerTitle: '🏖️ NSE FO HOLIDAY: ' + holidayDesc, message: 'Cloud trigger sleeping cleanly for NSE holiday.', nextHoliday: nextHoliday };
+    return { open: false, eodWindow: false, ghWakeWindow: false, stateKey: 'HOL:' + ymd, statusLabel: 'HOLIDAY OFF', bannerTitle: '🏖️ NSE FO HOLIDAY: ' + holidayDesc, message: 'Cloud trigger sleeping cleanly for NSE holiday.', nextHoliday: nextHoliday };
   }
   if (isWeekend) {
-    return { open: false, eodWindow: false, stateKey: 'WKND:' + ymd, statusLabel: 'WEEKEND OFF', bannerTitle: '🌙 WEEKEND — AUTO STANDBY', message: 'Cloud trigger sleeping cleanly over weekend.', nextHoliday: nextHoliday };
+    return { open: false, eodWindow: false, ghWakeWindow: false, stateKey: 'WKND:' + ymd, statusLabel: 'WEEKEND OFF', bannerTitle: '🌙 WEEKEND — AUTO STANDBY', message: 'Cloud trigger sleeping cleanly over weekend.', nextHoliday: nextHoliday };
   }
   if (hhmmss >= 91500 && hhmmss <= 153030) {
-    return { open: true, eodWindow: false, stateKey: 'LIVE', ymd: ymd, nextHoliday: nextHoliday };
+    return { open: true, eodWindow: false, ghWakeWindow: ghWakeWindow, stateKey: 'LIVE', ymd: ymd, nextHoliday: nextHoliday };
   }
   if (hhmmss > 153030 && hhmmss <= 153230) {
-    return { open: true, eodWindow: true, stateKey: 'EOD:' + ymd, ymd: ymd, nextHoliday: nextHoliday };
+    return { open: true, eodWindow: true, ghWakeWindow: false, stateKey: 'EOD:' + ymd, ymd: ymd, nextHoliday: nextHoliday };
   }
-  return { open: false, eodWindow: false, stateKey: 'CLOSED:' + ymd + ':' + (hhmmss > 153030), statusLabel: 'SLEEPING (OFF)', bannerTitle: '🌙 MARKET CLOSED — AUTO-OFF', message: 'Auto-resumes 09:15 IST next trading day. Next NSE Holiday: ' + nextHoliday, nextHoliday: nextHoliday };
+  return { open: false, eodWindow: false, ghWakeWindow: ghWakeWindow, stateKey: 'CLOSED:' + ymd + ':' + (hhmmss > 153030), statusLabel: 'SLEEPING (OFF)', bannerTitle: '🌙 MARKET CLOSED — AUTO-OFF', message: 'Auto-resumes 09:15 IST next trading day. Next NSE Holiday: ' + nextHoliday, nextHoliday: nextHoliday };
+}
+
+function maybeWakeGitHubStream_(props) {
+  const pat = String(props.getProperty(PROP_KEYS.GH_PAT) || '').trim();
+  if (!pat) return { attempted: false, reason: 'no_pat' };
+  const lastWakeMs = Number(props.getProperty(PROP_KEYS.GH_WAKE_MS) || 0);
+  if (lastWakeMs && Date.now() - lastWakeMs < 360000) {
+    return { attempted: false, reason: 'cooldown' };
+  }
+  const repo = String(props.getProperty(PROP_KEYS.GH_REPO) || 'avinashdet-debug/apex-option-buyer-terminal').trim();
+  const hdrs = {
+    Authorization: 'token ' + pat,
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'apex-gas-autowake',
+  };
+  try {
+    const runsResp = UrlFetchApp.fetch(
+      'https://api.github.com/repos/' + repo + '/actions/runs?per_page=4',
+      { method: 'get', headers: hdrs, muteHttpExceptions: true }
+    );
+    if (runsResp.getResponseCode() === 200) {
+      const runs = JSON.parse(runsResp.getContentText()).workflow_runs || [];
+      const activeRun = runs.find(
+        (r) =>
+          r.name === 'APEX Live NSE 30s Market Automation (curl_cffi)' &&
+          (r.status === 'in_progress' || r.status === 'queued' || r.status === 'waiting')
+      );
+      if (activeRun) {
+        props.setProperty(PROP_KEYS.GH_WAKE_MS, String(Date.now()));
+        return { attempted: true, dispatched: false, reason: 'already_active', runId: activeRun.id };
+      }
+    }
+    const dispResp = UrlFetchApp.fetch(
+      'https://api.github.com/repos/' + repo + '/actions/workflows/apex_live_market.yml/dispatches',
+      {
+        method: 'post',
+        contentType: 'application/json',
+        headers: hdrs,
+        payload: JSON.stringify({ ref: 'main', inputs: { mode: 'stream_market_hours' } }),
+        muteHttpExceptions: true,
+      }
+    );
+    props.setProperty(PROP_KEYS.GH_WAKE_MS, String(Date.now()));
+    const code = dispResp.getResponseCode();
+    return { attempted: true, dispatched: code === 204, status: code };
+  } catch (err) {
+    return { attempted: true, dispatched: false, error: String(err && err.message ? err.message : err) };
+  }
 }
 
 function runDirectGasRefresh(forceRun) {
@@ -1015,8 +1107,9 @@ function runDirectGasRefresh(forceRun) {
   const isForced = forceRun === true;
 
   // Yield cleanly when curl_cffi / Chrome Debugging feeder pushed within last 120 seconds
+  let lastCdp = 0;
   try {
-    const lastCdp = Number(CacheService.getScriptCache().get('APEX_LAST_CDP_MS') || 0);
+    lastCdp = Number(CacheService.getScriptCache().get('APEX_LAST_CDP_MS') || 0);
     if (!isForced && lastCdp && Date.now() - lastCdp < 120000) {
       return { ok: true, skipped: 'External feeder active' };
     }
@@ -1025,8 +1118,30 @@ function runDirectGasRefresh(forceRun) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const props = PropertiesService.getScriptProperties();
   let eodYmdPending = '';
+  let earlyCfg = null;
   if (!isForced) {
     const sched = evaluateCloudScheduleIst_(new Date());
+    if (sched.ghWakeWindow && (!lastCdp || Date.now() - lastCdp >= 180000)) {
+      const wake = maybeWakeGitHubStream_(props);
+      if (wake && (wake.dispatched || wake.reason === 'already_active' || wake.reason === 'cooldown')) {
+        if (!sched.open) {
+          handleStatusHeartbeat_({
+            source: 'GAS-GH-AUTOWAKE',
+            statusLabel: 'PRE-OPEN ARM',
+            bannerTitle: '⏱️ PRE-OPEN — AUTO-WAKING CLOUD FEEDER',
+            message: 'GitHub Actions cloud feeder armed for 09:15:00 IST. Next NSE Holiday: ' + sched.nextHoliday,
+            nextHoliday: sched.nextHoliday,
+            scheduleText: '09:15-15:30 IST (Cloud Auto Holiday)',
+          });
+          props.deleteProperty('APEX_CLOUD_OFF_KEY');
+          return { ok: true, ghWake: wake };
+        }
+        earlyCfg = readConfig_(ss);
+        if (!earlyCfg.cloudRelayUrl) {
+          return { ok: true, ghWake: wake };
+        }
+      }
+    }
     if (!sched.open) {
       const prevOff = props.getProperty('APEX_CLOUD_OFF_KEY') || '';
       if (prevOff !== sched.stateKey) {
@@ -1053,7 +1168,7 @@ function runDirectGasRefresh(forceRun) {
   let bundle;
   let sourceLabel = 'GAS-DIRECT';
   try {
-    const cfg = readConfig_(ss);
+    const cfg = earlyCfg || readConfig_(ss);
     // Network fetch runs OUTSIDE ScriptLock so timeouts never block live pushes
     if (cfg.cloudRelayUrl && cfg.cloudRelayUrl.indexOf('http') === 0) {
       sourceLabel = 'CLOUD-RELAY-CURL';
@@ -1217,14 +1332,16 @@ function updateErrorBanner_(msg) {
   } catch (e) {}
 }
 
-function enableBackgroundTrigger() {
+function enableBackgroundTrigger(silent) {
   disableBackgroundTrigger(true);
   ScriptApp.newTrigger('runDirectGasRefresh').timeBased().everyMinutes(1).create();
-  try {
-    SpreadsheetApp.getUi().alert(
-      '1-Minute Cloud Auto-Trigger Enabled.\n\nRuns completely in Google Cloud (laptop OFF) with auto-ON at 09:15 IST, auto-OFF at 15:30 IST, and 2026 NSE Holiday skipping.\nSet Cloud Relay URL in CONFIG!B21 (from apex_curl_cffi_feeder.py --server) so Google Cloud bypasses NSE Akamai blocks.'
-    );
-  } catch (e) {}
+  if (!silent) {
+    try {
+      SpreadsheetApp.getUi().alert(
+        '1-Minute Cloud Auto-Trigger Enabled.\n\nRuns completely in Google Cloud (laptop OFF) with auto-ON at 09:05 IST (GitHub Auto-Wake), auto-OFF at 15:30 IST, and NSE Holiday skipping.\nSet Cloud Relay URL in CONFIG!B21 or Cloud Auto-Wake PAT for zero-block cloud automation.'
+      );
+    } catch (e) {}
+  }
 }
 
 function disableBackgroundTrigger(silent) {
@@ -2791,6 +2908,25 @@ function renderRadarSheet_(ctx) {
     }
     sh.getRange(54, 1, smRows.length, 12).setValues(smRows).setFontSize(9);
     sh.getRange(54, 1, 1, 12).setBackground('#1e293b').setFontColor('#e2e8f0').setFontWeight('bold');
+    const props = ctx.props || PropertiesService.getScriptProperties();
+    const needsRadarLayout = props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v18';
+    for (let mr = 54; mr <= 57; mr++) {
+      if (!sh.getRange(mr, 6).isPartOfMerge()) {
+        sh.getRange(mr, 6, 1, 7).merge();
+      }
+    }
+    sh.getRange(55, 1, 3, 12).setHorizontalAlignment('left').setVerticalAlignment('middle');
+    sh.getRange(55, 6, 3, 7).setWrap(true);
+    if (needsRadarLayout) {
+      sh.setColumnWidth(1, 205);
+      sh.setColumnWidths(2, 4, 115);
+      sh.setColumnWidth(11, 195);
+      sh.setColumnWidth(12, 265);
+      for (let hr = 55; hr <= 57; hr++) {
+        sh.setRowHeight(hr, 24);
+      }
+      props.setProperty(PROP_KEYS.LAYOUT_VER, 'v18');
+    }
   } catch (smErr) {}
 }
 

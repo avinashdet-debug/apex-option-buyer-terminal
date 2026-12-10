@@ -1252,10 +1252,14 @@ def serve_relay(nse: NseCurlClient, token: str, host: str, port: int):
     srv.serve_forever()
 
 
-def parse_until_ist(until_str: str) -> tuple[int, int] | None:
+def parse_until_ist(until_str: str, ref_dt: datetime | None = None) -> tuple[int, int] | None:
     if not until_str:
         return None
-    parts = until_str.strip().split(":")
+    cleaned = until_str.strip().lower()
+    if cleaned == "auto":
+        ref = ref_dt or now_ist()
+        return (12, 25) if (ref.hour, ref.minute) < (12, 5) else (15, 33)
+    parts = cleaned.split(":")
     if len(parts) < 2:
         return None
     return int(parts[0]), int(parts[1])
@@ -1265,7 +1269,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
     webapp_url = cfg["webapp_url"]
     token = cfg["token"]
     interval = max(10, int(cfg.get("interval", 30)))
-    until_hm = parse_until_ist(getattr(args, "until_ist", "") or "")
+    until_hm = parse_until_ist(getattr(args, "until_ist", "") or "", now_ist())
     max_minutes = int(getattr(args, "max_minutes", 0) or 0)
     started_mono = time.monotonic()
     exit_when_closed = bool(getattr(args, "exit_when_closed", False))
@@ -1296,7 +1300,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
         is_weekend = today.weekday() >= 5
         holiday_desc = holidays.get(today)
         in_regular_hours = (9, 15, 0) <= hhmmss <= (15, 30, 30)
-        in_preopen_arm = (9, 0, 0) <= hhmmss < (9, 15, 0)
+        in_preopen_arm = not is_weekend and not holiday_desc and (8, 40, 0) <= hhmmss < (9, 15, 0)
 
         should_stream = args.force or args.once
         if not should_stream:
@@ -1409,7 +1413,7 @@ def main():
     parser.add_argument("--host", default="0.0.0.0", help="Relay HTTP bind host (default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")), help="Relay HTTP port (default $PORT or 8080)")
     parser.add_argument("--proxy", default=os.environ.get("APEX_PROXY_URL", ""), help="Optional HTTP/SOCKS proxy URL")
-    parser.add_argument("--until-ist", default="", help="Stop cleanly at IST HH:MM (for 2-part GitHub Actions coverage)")
+    parser.add_argument("--until-ist", default="", help="Stop cleanly at IST HH:MM or 'auto' (12:25 AM-handoff / 15:33 EOD)")
     parser.add_argument("--max-minutes", type=int, default=0, help="Graceful runtime limit in minutes")
     parser.add_argument("--exit-when-closed", action="store_true", help="Send standby heartbeat and exit if market closed/holiday")
     parser.add_argument("--smoke-test", action="store_true", help="Verify NSE curl_cffi live fetch without posting to Google Sheets")
