@@ -38,6 +38,8 @@ const PROP_KEYS = {
   GH_REPO: 'APEX_GH_REPO',
   GH_WAKE_MS: 'APEX_GH_WAKE_MS',
   LAYOUT_VER: 'APEX_LAYOUT_VER',
+  LAST_EXIT: 'APEX_PAPER_LAST_EXIT',
+  LAST_CHOP_MS: 'APEX_LAST_CHOP_MS',
 };
 
 const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
@@ -537,7 +539,8 @@ function buildRadarSheet_(sh) {
   sh.getRange(31, 1, 21, 7).setValues(seedRows);
 
   sh.setColumnWidths(1, 11, 110);
-  sh.setColumnWidth(1, 205);
+  sh.setColumnWidth(1, 225);
+  sh.setColumnWidths(2, 4, 145);
   sh.setColumnWidth(8, 112);
   sh.setColumnWidth(11, 195);
   sh.setColumnWidth(12, 265);
@@ -830,8 +833,8 @@ function upgradeTerminalVisuals() {
     chain.setColumnWidth(33, 125);
   }
   if (radar) {
-    radar.setColumnWidth(1, 205);
-    radar.setColumnWidths(2, 4, 115);
+    radar.setColumnWidth(1, 225);
+    radar.setColumnWidths(2, 4, 145);
     radar.setColumnWidth(8, 112);
     radar.setColumnWidth(11, 195);
     radar.setColumnWidth(12, 265);
@@ -1121,7 +1124,7 @@ function runDirectGasRefresh(forceRun) {
   let earlyCfg = null;
   if (!isForced) {
     const sched = evaluateCloudScheduleIst_(new Date());
-    if (sched.ghWakeWindow && (!lastCdp || Date.now() - lastCdp >= 180000)) {
+    if (sched.ghWakeWindow && (!lastCdp || Date.now() - lastCdp >= 120000)) {
       const wake = maybeWakeGitHubStream_(props);
       if (wake && (wake.dispatched || wake.reason === 'already_active' || wake.reason === 'cooldown')) {
         if (!sched.open) {
@@ -1548,8 +1551,19 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   }
   props.setProperty(PROP_KEYS.LAST_WALLS, JSON.stringify({ symbol: symbol, callWall: callWall.strike, putWall: putWall.strike }));
 
-  // Distinct-tick + 30s + 5m + 15m aggregate deltas (auto-seeded from 1s NSE chartMetrics when CacheService is cold!)
+  // Forward-ATM strike (closest to S_eff) eliminates synthetic Spot-vs-Forward strike-snap straddle jumps
+  const fwdAtmIdx = findClosestIndex_(strikeList, S_eff);
+  const fwdAtmRow = enriched[fwdAtmIdx] || enriched[atmIdx] || {};
+  const fwdAtmStrike = fwdAtmRow.strike || atmStrike;
+  const fwdExtrinsic =
+    fwdAtmRow.ce && fwdAtmRow.pe && fwdAtmRow.ce.ltp > 0 && fwdAtmRow.pe.ltp > 0
+      ? 2 * Math.min(fwdAtmRow.ce.ltp, fwdAtmRow.pe.ltp)
+      : atmStraddle;
+  const avgAtmIv = 0.5 * ((Number(fallbackCeIv) || 0) + (Number(fallbackPeIv) || 0));
+
+  // Distinct-tick + 30s + 5m + 15m aggregate deltas (forward-extrinsic comparison eliminates ATM-snap distortion!)
   const nowMs = Date.now();
+  const isFreshNseTick = !prevSnap || !prevSnap.nseTimestamp || prevSnap.nseTimestamp !== nseTimestamp;
   const hasWarm5m = snap5m && Math.abs((nowMs - (snap5m.tsMs || 0)) - 300000) <= 120000;
   const hasWarm15m = snap15m && Math.abs((nowMs - (snap15m.tsMs || 0)) - 900000) <= 240000;
   const dSpot30s = prevDistinct ? spot - prevDistinct.spot : 0;
@@ -1561,9 +1575,18 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     ? spot - snap15m.spot
     : (chartMetrics && chartMetrics.dSpot15m != null ? Number(chartMetrics.dSpot15m) : dSpot5m);
   const dFut30s = prevSnap && futObj.ltp > 0 && prevSnap.futLtp > 0 ? futObj.ltp - prevSnap.futLtp : 0;
-  const dStraddle30s = prevDistinct ? atmStraddle - prevDistinct.atmStraddle : 0;
-  const dStraddle5m = snap5m ? atmStraddle - snap5m.atmStraddle : dStraddle30s;
-  const dStraddle15mPct = snap15m && snap15m.atmStraddle > 0 ? ((atmStraddle - snap15m.atmStraddle) / snap15m.atmStraddle) * 100 : 0;
+  const extrinsicStradDiff = (refSnap) => {
+    if (!refSnap) return 0;
+    if (refSnap.fwdExtrinsic > 0 && fwdExtrinsic > 0) {
+      return fwdExtrinsic - refSnap.fwdExtrinsic;
+    }
+    return atmStraddle - (Number(refSnap.atmStraddle) || 0);
+  };
+  const dStraddle30s = prevDistinct ? extrinsicStradDiff(prevDistinct) : 0;
+  const dStraddle5m = snap5m ? extrinsicStradDiff(snap5m) : dStraddle30s;
+  const baseEx15m = snap15m && snap15m.fwdExtrinsic > 0 ? Number(snap15m.fwdExtrinsic) : (snap15m && snap15m.atmStraddle > 0 ? Number(snap15m.atmStraddle) : 0);
+  const currEx15m = snap15m && snap15m.fwdExtrinsic > 0 ? fwdExtrinsic : atmStraddle;
+  const dStraddle15mPct = baseEx15m > 0 ? ((currEx15m - baseEx15m) / baseEx15m) * 100 : 0;
   const currNetChgOi = totalPeChgOi - totalCeChgOi;
   const dNetChgOi30s = prevDistinct ? currNetChgOi - prevDistinct.netChgOi : 0;
   const dNetChgOi5m = snap5m ? currNetChgOi - snap5m.netChgOi : dNetChgOi30s;
@@ -1571,6 +1594,15 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   const dPcr5m = snap5m && snap5m.pcrOi ? pcrOi - snap5m.pcrOi : 0;
   const dPcr15m = snap15m && snap15m.pcrOi ? pcrOi - snap15m.pcrOi : dPcr5m;
   const dFutOi30s = prevSnap && futObj.oi > 0 && prevSnap.futOi > 0 ? futObj.oi - prevSnap.futOi : 0;
+  let rangeMinSpot = Infinity;
+  let rangeMaxSpot = -Infinity;
+  const rangeCutoff = nowMs - 1200000;
+  history.forEach((h) => {
+    if ((h.tsMs || 0) >= rangeCutoff && h.spot > 0) {
+      rangeMinSpot = Math.min(rangeMinSpot, h.spot);
+      rangeMaxSpot = Math.max(rangeMaxSpot, h.spot);
+    }
+  });
   const chop = computeSpotChopMetrics_(history, spot, chartMetrics);
 
   // 6-Pillar Option Buyer Conviction Scoring
@@ -1619,13 +1651,17 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   props.setProperty(PROP_KEYS.CYCLE, String(cycle));
   const istNowStr = formatIstTime_(new Date());
 
-  // Paper Trading Engine (2-Stage Ratchet + Chop ER + Persistence + IV-VWAP + spotScale + Time/Market Guard)
+  // Paper Trading Engine (2-Stage Ratchet + Chop Hysteresis + Anti-Chase Cooldown + Fast Stall Exit)
   const paperSummary = runPaperTradeEngine_(ss, cfg, props, {
+    nowMs: nowMs,
     istNowStr: istNowStr,
+    isFreshNseTick: isFreshNseTick,
     symbol: symbol,
     expiry: expiry,
     marketStatus: mktInfo.marketStatus || 'LIVE',
     spot: spot,
+    rangeMinSpot: rangeMinSpot < Infinity ? rangeMinSpot : 0,
+    rangeMaxSpot: rangeMaxSpot > -Infinity ? rangeMaxSpot : 0,
     maxPain: maxPain,
     callWall: callWall.strike,
     putWall: putWall.strike,
@@ -1650,6 +1686,10 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     tsMs: Date.now(),
     nseTimestamp: nseTimestamp,
     spot: spot,
+    atmStrike: atmStrike,
+    fwdAtmStrike: fwdAtmStrike,
+    fwdExtrinsic: fwdExtrinsic,
+    avgAtmIv: avgAtmIv,
     futLtp: futObj.ltp,
     futOi: futObj.oi,
     atmStraddle: atmStraddle,
@@ -2120,6 +2160,15 @@ function computeConvictionEngine_(m) {
   ceTotal = Math.round(ceTotal);
   peTotal = Math.round(peTotal);
 
+  // Prevent static session-cumulative OI/Breadth floors from firing STRONG BUY when short-term momentum is dead flat/opposed
+  const spot5mMove = (m.dSpot5m || 0) / spotScale;
+  if (spot5mMove < 1.5 && m.dSpot30s <= 0) {
+    ceTotal = Math.min(ceTotal, 73);
+  }
+  if (spot5mMove > -1.5 && m.dSpot30s >= 0) {
+    peTotal = Math.min(peTotal, 73);
+  }
+
   const edge = Math.abs(ceTotal - peTotal);
   const topSide = ceTotal >= peTotal ? 'CE' : 'PE';
   const topScore = Math.max(ceTotal, peTotal);
@@ -2262,9 +2311,29 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     return summary;
   }
 
+  const nowMs = state.nowMs || Date.now();
   const spotScale = state.spot > 0 ? state.spot / 25000 : 1;
   const istHHMM = Number(Utilities.formatDate(new Date(), 'Asia/Kolkata', 'HHmm'));
   const marketIsOpen = isMarketOpenStatus_(state.marketStatus);
+
+  const recordPaperExit_ = (closedPos, exitBid, mtmRs, reasonStr) => {
+    try {
+      props.setProperty(
+        PROP_KEYS.LAST_EXIT,
+        JSON.stringify({
+          tsMs: nowMs,
+          symbol: closedPos.symbol || state.symbol,
+          side: closedPos.side,
+          contract: closedPos.contract,
+          entryAsk: closedPos.entryAsk,
+          exitBid: exitBid,
+          bestSpot: closedPos.bestSpot || state.spot,
+          mtmRs: mtmRs,
+          reason: reasonStr,
+        })
+      );
+    } catch (e) {}
+  };
 
   // 1. Manage existing open position
   if (openPos) {
@@ -2274,7 +2343,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       ? Utilities.formatDate(new Date(openPos.entryTsMs), 'Asia/Kolkata', 'yyyy-MM-dd')
       : todayIst;
     const posExpired =
-      Boolean(openPos.expiry) && parseNseDate_(openPos.expiry, 15, 30, 0) < Date.now();
+      Boolean(openPos.expiry) && parseNseDate_(openPos.expiry, 15, 30, 0) < nowMs;
     if (entryIst !== todayIst || posExpired) {
       const settleBid = openPos.lastBid > 0 ? openPos.lastBid : openPos.entryAsk;
       const settleMtm = (settleBid - openPos.entryAsk) * openPos.lotSize;
@@ -2319,6 +2388,12 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     const validQuote = rawBid > 0;
     const currBid = validQuote ? rawBid : (openPos.lastBid > 0 ? openPos.lastBid : openPos.entryAsk);
     openPos.lastBid = currBid;
+    if (state.spot > 0) {
+      openPos.bestSpot =
+        openPos.side === 'CE'
+          ? Math.max(openPos.bestSpot || state.spot, state.spot)
+          : Math.min(openPos.bestSpot || state.spot, state.spot);
+    }
     if (validQuote) {
       openPos.peakBid = Math.max(openPos.peakBid, currBid);
     }
@@ -2343,7 +2418,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     const oppScore = openPos.side === 'CE' ? state.conviction.peTotal : state.conviction.ceTotal;
     let exitReason = '';
 
-    const holdMins = openPos.entryTsMs ? (Date.now() - openPos.entryTsMs) / 60000 : 0;
+    const holdMins = openPos.entryTsMs ? (nowMs - openPos.entryTsMs) / 60000 : 0;
     const hardStopPct = state.tteMinutes <= 180 ? -20 : -26;
     const spotAgainst5m = openPos.side === 'CE' ? (state.dSpot5m || 0) < -15 * spotScale : (state.dSpot5m || 0) > 15 * spotScale;
     if (state.tteMinutes <= 12 || istHHMM >= 1525) {
@@ -2354,9 +2429,11 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       exitReason = 'CONVICTION FLIP (' + sideScore + ' vs ' + oppScore + ')';
     } else if (validQuote && pnlPct <= -16 && oppScore >= sideScore) {
       exitReason = 'OPPOSITE FLOW (' + sideScore + ' vs ' + oppScore + ')';
-    } else if (validQuote && holdMins >= 4 && peakPct < 5 && pnlPct <= -8) {
+    } else if (validQuote && holdMins >= 5 && peakPct < 4 && pnlPct <= -9) {
       exitReason = 'THESIS STALLED (' + pnlPct.toFixed(1) + '% in ' + Math.round(holdMins) + 'm)';
-    } else if (validQuote && pnlPct <= -18 && (sideScore < 58 || spotAgainst5m)) {
+    } else if (validQuote && holdMins >= 12 && peakPct < 5 && pnlPct <= -5) {
+      exitReason = 'THESIS STALLED (' + pnlPct.toFixed(1) + '% in ' + Math.round(holdMins) + 'm)';
+    } else if (validQuote && pnlPct <= -14 && (sideScore < 60 || spotAgainst5m)) {
       exitReason = 'THESIS INVALIDATED (' + pnlPct.toFixed(1) + '%)';
     } else if (validQuote && pnlPct <= hardStopPct) {
       exitReason = 'MAX RISK GUARD (' + pnlPct.toFixed(1) + '%)';
@@ -2368,6 +2445,9 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
 
     if (exitReason) {
       updatePaperRow_(paperSh, openPos.rowIdx, currBid, openPos.peakBid, openPos.ratchetSl || 0, openPos.entryScore || 0, state.istNowStr + ' CLOSED', exitReason, mtmRs);
+      if (exitReason !== 'EOD / 0DTE AUTO CLOSE') {
+        recordPaperExit_(openPos, currBid, mtmRs, exitReason);
+      }
       props.deleteProperty(PROP_KEYS.PAPER_OPEN);
       recomputePaperHeader_(paperSh, null);
       return { status: 'CLOSED (' + exitReason + ')', contract: openPos.contract, entryAsk: openPos.entryAsk, currBid: currBid, mtmRs: mtmRs };
@@ -2388,7 +2468,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     return summary;
   }
 
-  // 3. Look for new clean option buyer entry (spotScale-normalized Chop/Vise/Pin + 2-Cycle Persistence + IV-VWAP)
+  // 3. Look for new clean option buyer entry (Chop Hysteresis + Distinct-Tick Persistence + Anti-Chase Cooldown)
   const nearMaxPainCrush =
     state.tteDays < 0.8 &&
     (state.dStraddle15mPct || 0) < -2.5 &&
@@ -2403,7 +2483,22 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     sideCand === 'CE'
       ? state.callWall > 0 && state.spot > state.callWall
       : state.putWall > 0 && state.spot < state.putWall;
-  const choppyRegime = Boolean(state.chop && state.chop.isChoppy) && !wallBreak;
+  const rawChoppy = Boolean(state.chop && state.chop.isChoppy);
+  const currEr15 = state.chop && state.chop.er15m != null ? Number(state.chop.er15m) : 1;
+  if (rawChoppy) {
+    props.setProperty(PROP_KEYS.LAST_CHOP_MS, String(nowMs));
+  } else if (currEr15 >= 0.42) {
+    props.deleteProperty(PROP_KEYS.LAST_CHOP_MS);
+  }
+  const lastChopMs = Number(props.getProperty(PROP_KEYS.LAST_CHOP_MS) || 0);
+  const hasRange20m = state.rangeMinSpot > 0 && state.rangeMaxSpot > 0;
+  const rangeBreak20m =
+    !hasRange20m ||
+    (sideCand === 'CE'
+      ? state.spot >= state.rangeMaxSpot + 5 * spotScale
+      : state.spot <= state.rangeMinSpot - 5 * spotScale);
+  const recentChopHysteresis = !wallBreak && currEr15 < 0.42 && !rangeBreak20m && lastChopMs > 0 && nowMs - lastChopMs <= 180000;
+  const choppyRegime = (rawChoppy && !wallBreak) || recentChopHysteresis;
   const ivCrushing =
     state.greekSummary &&
     state.greekSummary.ivVsVwap != null &&
@@ -2426,15 +2521,41 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       const rawSig = props.getProperty(PROP_KEYS.SIGNAL_STREAK);
       prevSig = rawSig ? JSON.parse(rawSig) : null;
     } catch (e) {}
-    const withinWindow = prevSig && prevSig.side === sideCand && Date.now() - (prevSig.tsMs || 0) <= 150000;
-    persistCount = withinWindow ? (Number(prevSig.count) || 1) + 1 : 1;
-    props.setProperty(PROP_KEYS.SIGNAL_STREAK, JSON.stringify({ side: sideCand, count: persistCount, tsMs: Date.now() }));
-  } else {
+    const withinWindow = prevSig && prevSig.side === sideCand && nowMs - (prevSig.tsMs || 0) <= 180000;
+    if (state.isFreshNseTick === false) {
+      // Never double-count an identical frozen NSE tick into a 2-cycle breakout confirmation
+      persistCount = withinWindow ? (Number(prevSig.count) || 1) : 0;
+    } else {
+      persistCount = withinWindow ? (Number(prevSig.count) || 1) + 1 : 1;
+      props.setProperty(PROP_KEYS.SIGNAL_STREAK, JSON.stringify({ side: sideCand, count: persistCount, tsMs: nowMs }));
+    }
+  } else if (state.isFreshNseTick !== false) {
     props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
   }
 
+  let cooldownBlocked = false;
+  let lastExitObj = null;
+  try {
+    const rawExit = props.getProperty(PROP_KEYS.LAST_EXIT);
+    lastExitObj = rawExit ? JSON.parse(rawExit) : null;
+  } catch (e) {}
+  if (lastExitObj && lastExitObj.symbol === state.symbol && lastExitObj.side === sideCand) {
+    const sinceExitMs = nowMs - (lastExitObj.tsMs || 0);
+    const brokePrevBest =
+      sideCand === 'CE'
+        ? state.spot >= (lastExitObj.bestSpot || 0) + 10 * spotScale
+        : state.spot <= (lastExitObj.bestSpot || Infinity) - 10 * spotScale;
+    if (lastExitObj.mtmRs <= 0) {
+      if (sinceExitMs < 720000 && !(state.conviction.topScore >= 84 && brokePrevBest)) {
+        cooldownBlocked = true;
+      }
+    } else if (sinceExitMs < 300000 && !brokePrevBest) {
+      cooldownBlocked = true;
+    }
+  }
+
   const confirmedSignal = persistCount >= 2 || wallBreak || state.conviction.topScore >= reqScore + 7;
-  if (!inBan && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge && confirmedSignal) {
+  if (!inBan && !cooldownBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge && confirmedSignal) {
     const side = sideCand;
     const slopeOk = side === 'CE' ? (state.dSpot5m || 0) >= -5 * spotScale : (state.dSpot5m || 0) <= 5 * spotScale;
     const notOverextended = wallBreak || (side === 'CE' ? (state.dSpot5m || 0) <= 32 * spotScale : (state.dSpot5m || 0) >= -32 * spotScale);
@@ -2446,15 +2567,33 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     const maxEntryDelta = state.tteMinutes <= 180 ? 0.68 : 0.78;
     const best =
       candidates &&
-      candidates.find(
-        (c) =>
-          Math.abs(c.delta) <= maxEntryDelta &&
-          c.score >= 65 &&
-          c.regime !== 'SHORT BUILD' &&
-          c.spreadPct <= cfg.maxSpreadPct &&
-          c.ltp >= 10 &&
-          c.d30Ltp >= 0
-      );
+      candidates.find((c) => {
+        if (
+          Math.abs(c.delta) > maxEntryDelta ||
+          c.score < 65 ||
+          c.regime === 'SHORT BUILD' ||
+          c.spreadPct > cfg.maxSpreadPct ||
+          c.ltp < 10 ||
+          c.d30Ltp < 0
+        ) {
+          return false;
+        }
+        const candContract = state.symbol + ' ' + state.expiry + ' ' + c.strike + ' ' + c.side;
+        if (
+          lastExitObj &&
+          lastExitObj.contract === candContract &&
+          nowMs - (lastExitObj.tsMs || 0) < 2700000 &&
+          lastExitObj.exitBid > 0
+        ) {
+          const askPx = c.ask > 0 ? c.ask : c.ltp;
+          const brokePrevBest =
+            side === 'CE'
+              ? state.spot >= (lastExitObj.bestSpot || 0) + 10 * spotScale
+              : state.spot <= (lastExitObj.bestSpot || Infinity) - 10 * spotScale;
+          if (!brokePrevBest && askPx > lastExitObj.exitBid * 0.96) return false;
+        }
+        return true;
+      });
     if (slopeOk && notOverextended && wallClear && best) {
       props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
       const entryAsk = best.ask > 0 ? best.ask : best.ltp;
@@ -2464,7 +2603,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       const newPos = {
         tradeId: tradeId,
         rowIdx: nextRow,
-        entryTsMs: Date.now(),
+        entryTsMs: nowMs,
         symbol: state.symbol,
         expiry: state.expiry,
         side: best.side,
@@ -2473,6 +2612,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
         lotSize: state.lotSize,
         entryAsk: entryAsk,
         lastBid: initBid,
+        bestSpot: state.spot,
         entryScore: state.conviction.topScore,
         peakBid: initBid,
         ratchetSl: 0,
@@ -2909,7 +3049,7 @@ function renderRadarSheet_(ctx) {
     sh.getRange(54, 1, smRows.length, 12).setValues(smRows).setFontSize(9);
     sh.getRange(54, 1, 1, 12).setBackground('#1e293b').setFontColor('#e2e8f0').setFontWeight('bold');
     const props = ctx.props || PropertiesService.getScriptProperties();
-    const needsRadarLayout = props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v18';
+    const needsRadarLayout = props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v19';
     for (let mr = 54; mr <= 57; mr++) {
       if (!sh.getRange(mr, 6).isPartOfMerge()) {
         sh.getRange(mr, 6, 1, 7).merge();
@@ -2918,14 +3058,14 @@ function renderRadarSheet_(ctx) {
     sh.getRange(55, 1, 3, 12).setHorizontalAlignment('left').setVerticalAlignment('middle');
     sh.getRange(55, 6, 3, 7).setWrap(true);
     if (needsRadarLayout) {
-      sh.setColumnWidth(1, 205);
-      sh.setColumnWidths(2, 4, 115);
+      sh.setColumnWidth(1, 225);
+      sh.setColumnWidths(2, 4, 145);
       sh.setColumnWidth(11, 195);
       sh.setColumnWidth(12, 265);
       for (let hr = 55; hr <= 57; hr++) {
         sh.setRowHeight(hr, 24);
       }
-      props.setProperty(PROP_KEYS.LAYOUT_VER, 'v18');
+      props.setProperty(PROP_KEYS.LAYOUT_VER, 'v19');
     }
   } catch (smErr) {}
 }
@@ -3243,6 +3383,10 @@ function saveHistoryCache_(symbol, history, curr) {
     tsMs: curr.tsMs,
     nseTimestamp: curr.nseTimestamp || '',
     spot: curr.spot,
+    atmStrike: curr.atmStrike || 0,
+    fwdAtmStrike: curr.fwdAtmStrike || 0,
+    fwdExtrinsic: curr.fwdExtrinsic || 0,
+    avgAtmIv: curr.avgAtmIv || 0,
     futLtp: curr.futLtp || 0,
     futOi: curr.futOi,
     atmStraddle: curr.atmStraddle,
