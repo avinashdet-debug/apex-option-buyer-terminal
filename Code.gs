@@ -112,6 +112,7 @@ function onOpen() {
     .addSeparator()
     .addItem('🔑 Show Feeder Bridge Config', 'showBridgeInfoDialog')
     .addItem('🎨 Refresh Charts & Column Layout (Keep Data)', 'upgradeTerminalVisuals')
+    .addItem('🧹 Clear Old Paper Trades (Start Fresh)', 'resetPaperJournal')
     .addItem('♻️ Initialize / Rebuild All Sheets', 'initializeTerminal')
     .addToUi();
 }
@@ -148,6 +149,32 @@ function configureCloudAutoWakeDialog() {
   }
   configureGitHubAutoWake(pat, currRepo);
   ui.alert('GitHub Cloud Auto-Wake configured and 1-Minute Trigger enabled!');
+}
+
+function resetPaperJournal() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getScriptProperties();
+  const paperSh = ss.getSheetByName(SHEET_NAMES.PAPER);
+  if (paperSh) {
+    const lastRow = paperSh.getLastRow();
+    if (lastRow >= 4) {
+      paperSh.getRange(4, 1, lastRow - 3, 14).clearContent().setBackground(null);
+    }
+    recomputePaperHeader_(paperSh, null);
+  }
+  [PROP_KEYS.PAPER_OPEN, PROP_KEYS.LAST_EXIT, PROP_KEYS.SIGNAL_STREAK, PROP_KEYS.LAST_CHOP_MS].forEach((k) => {
+    props.deleteProperty(k);
+  });
+  try {
+    const rawLast = props.getProperty(PROP_KEYS.LAST_STATE);
+    if (rawLast) {
+      const parsedLast = JSON.parse(rawLast);
+      parsedLast.paper = { status: 'FLAT', contract: '--', entryAsk: 0, currBid: 0, mtmRs: 0 };
+      props.setProperty(PROP_KEYS.LAST_STATE, JSON.stringify(parsedLast));
+    }
+  } catch (e) {}
+  SpreadsheetApp.flush();
+  return { ok: true, cleared: true };
 }
 
 function runManualRefresh() {
@@ -1673,6 +1700,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     dStraddle5m: dStraddle5m,
     dStraddle15mPct: dStraddle15mPct,
     chop: chop,
+    chartMetrics: chartMetrics,
     greekSummary: greekSummary,
     smartMoney: smartMoney,
     lotSize: lotSize,
@@ -2075,10 +2103,12 @@ function computeConvictionEngine_(m) {
   const netDeltaBonusPe = m.dNetChgOi30s < 0 ? 5 : m.dNetChgOi30s > 0 ? -4 : 0;
   const spurtDiff = m.oiSpurts ? (Number(m.oiSpurts.ceFlowCount) || 0) - (Number(m.oiSpurts.peFlowCount) || 0) : 0;
   const spurtBoost = clamp_(spurtDiff * 1.5, -5, 5);
-  const p1Ce = clamp_(Math.round(50 + sessionNorm * 0.6 + freshNorm + (ceShortCover > peShortCover ? 10 : 0) + netDeltaBonusCe + spurtBoost), 0, 100);
-  const p1Pe = clamp_(Math.round(50 - sessionNorm * 0.6 - freshNorm + (peShortCover > ceShortCover ? 10 : 0) + netDeltaBonusPe - spurtBoost), 0, 100);
+  const undOiPct = m.oiSpurts && m.oiSpurts.underlying ? Number(m.oiSpurts.underlying.avgInOI) || 0 : 0;
+  const undOiBoost = undOiPct >= 4 ? 2 : 0;
+  const p1Ce = clamp_(Math.round(50 + sessionNorm * 0.6 + freshNorm + (ceShortCover > peShortCover ? 10 + undOiBoost : 0) + netDeltaBonusCe + spurtBoost), 0, 100);
+  const p1Pe = clamp_(Math.round(50 - sessionNorm * 0.6 - freshNorm + (peShortCover > ceShortCover ? 10 + undOiBoost : 0) + netDeltaBonusPe - spurtBoost), 0, 100);
 
-  // Pillar 2 (20%): Spot-normalized Multi-Timeframe Velocity + Futures Open Drive + ORB-15m
+  // Pillar 2 (20%): Spot-normalized Multi-Timeframe Velocity + Futures Open Drive + ORB-15m & Session H/L
   const spotScale = m.spot > 0 ? m.spot / 25000 : 1;
   const futBasis = m.futObj.ltp > 0 ? m.futObj.basis : 0;
   const futChgPct = m.futObj.ltp > 0 ? Number(m.futObj.pChange) || 0 : 0;
@@ -2095,9 +2125,11 @@ function computeConvictionEngine_(m) {
   );
   const orbBreakUp = m.chartMetrics && m.chartMetrics.orbReady && m.spot > m.chartMetrics.orb15High;
   const orbBreakDn = m.chartMetrics && m.chartMetrics.orbReady && m.spot < m.chartMetrics.orb15Low;
+  const dayBreakUp = m.chartMetrics && m.chartMetrics.sessionHigh > 0 && m.spot > m.chartMetrics.sessionHigh;
+  const dayBreakDn = m.chartMetrics && m.chartMetrics.sessionLow > 0 && m.spot < m.chartMetrics.sessionLow;
   const orbStatus = !m.chartMetrics || !m.chartMetrics.orbReady ? '' : orbBreakUp ? ' | >ORB' : orbBreakDn ? ' | <ORB' : ' | In ORB';
-  const p2Ce = clamp_(Math.round(50 + velSignal + (m.dFutOi30s > 0 && (m.dSpot30s > 0 || m.dFut30s > 0) ? 6 : 0) + (orbBreakUp ? 5 : orbBreakDn ? -3 : 0)), 0, 100);
-  const p2Pe = clamp_(Math.round(50 - velSignal + (m.dFutOi30s > 0 && (m.dSpot30s < 0 || m.dFut30s < 0) ? 6 : 0) + (orbBreakDn ? 5 : orbBreakUp ? -3 : 0)), 0, 100);
+  const p2Ce = clamp_(Math.round(50 + velSignal + (m.dFutOi30s > 0 && (m.dSpot30s > 0 || m.dFut30s > 0) ? 6 : 0) + (orbBreakUp ? 5 : orbBreakDn ? -3 : 0) + (dayBreakUp ? 3 : 0)), 0, 100);
+  const p2Pe = clamp_(Math.round(50 - velSignal + (m.dFutOi30s > 0 && (m.dSpot30s < 0 || m.dFut30s < 0) ? 6 : 0) + (orbBreakDn ? 5 : orbBreakUp ? -3 : 0) + (dayBreakDn ? 3 : 0)), 0, 100);
 
   // Pillar 3 (15%): Orderbook Imbalance & Volume Intensity
   const ceImb = ceSellQty > 0 ? ceBuyQty / ceSellQty : 1;
@@ -2107,12 +2139,14 @@ function computeConvictionEngine_(m) {
   const p3Ce = clamp_(Math.round(45 + clamp_((ceImb - 1) * 28, -15, 25) + Math.min(ceTurnover, 25) * 0.8), 0, 100);
   const p3Pe = clamp_(Math.round(45 + clamp_((peImb - 1) * 28, -15, 25) + Math.min(peTurnover, 25) * 0.8), 0, 100);
 
-  // Pillar 4 (15%): Dealer GEX, Wall Migration & OI Wall Clearance
+  // Pillar 4 (15%): Dealer GEX, Vanna Hedge Flow, Wall Migration & OI Wall Clearance
   const gexBoost = m.totalNetGex < 0 ? 18 : -8; // Short-gamma environment amplifies buyer trends!
+  const netVanna = m.greekSummary && m.greekSummary.netVanna != null ? Number(m.greekSummary.netVanna) || 0 : 0;
+  const vannaBias = clamp_(netVanna * 500, -4, 4);
   const callDistPct = m.callWall.strike > 0 ? ((m.callWall.strike - m.spot) / m.spot) * 100 : 1;
   const putDistPct = m.putWall.strike > 0 ? ((m.spot - m.putWall.strike) / m.spot) * 100 : 1;
-  const p4Ce = clamp_(Math.round(50 + gexBoost + clamp_(callDistPct * 15, -15, 20) + (m.spot > m.maxPain ? 6 : -4) + (m.wallShiftBias || 0)), 0, 100);
-  const p4Pe = clamp_(Math.round(50 + gexBoost + clamp_(putDistPct * 15, -15, 20) + (m.spot < m.maxPain ? 6 : -4) - (m.wallShiftBias || 0)), 0, 100);
+  const p4Ce = clamp_(Math.round(50 + gexBoost + clamp_(callDistPct * 15, -15, 20) + (m.spot > m.maxPain ? 6 : -4) + (m.wallShiftBias || 0) + vannaBias), 0, 100);
+  const p4Pe = clamp_(Math.round(50 + gexBoost + clamp_(putDistPct * 15, -15, 20) + (m.spot < m.maxPain ? 6 : -4) - (m.wallShiftBias || 0) - vannaBias), 0, 100);
 
   // Pillar 5 (15%): IV Skew, IV-VWAP Regime, spotScale Straddle Expansion, Γ/|Θ| & Dynamic PCR Slope
   const ivSkew = m.atmPeIv - m.atmCeIv;
@@ -2125,16 +2159,19 @@ function computeConvictionEngine_(m) {
   const p5Ce = clamp_(Math.round(44 + Math.min(ceMaxGt * 3.0, 20) + stradBoost + ivVwapBoost + pcrSlopeCe + pcrStaticCe), 0, 100);
   const p5Pe = clamp_(Math.round(44 + Math.min(peMaxGt * 3.0, 20) + stradBoost + ivVwapBoost - pcrSlopeCe - pcrStaticCe + (ivSkew > 4 ? 5 : 0)), 0, 100);
 
-  // Pillar 6 (10%): True Constituent FFMC Breadth + FII/Pro Institutional Prior + VIX
+  // Pillar 6 (10%): Constituent FFMC Breadth + Weighted Chg% + FII Fut/Opt/Cash Flow + VIX
   const adv = m.breadth.advances || 0;
   const dec = m.breadth.declines || 0;
   const countRatio = adv + dec > 0 ? (adv - dec) / (adv + dec) : 0;
   const ffmcRatio = m.breadth.ffmcUpPct != null ? clamp_((m.breadth.ffmcUpPct - 50) / 50, -1, 1) : countRatio;
   const breadthRatio = m.breadth.ffmcUpPct != null ? (countRatio * 0.45 + ffmcRatio * 0.55) : countRatio;
+  const ffmcChgBoost = m.breadth.ffmcWeightedChgPct != null ? clamp_(Number(m.breadth.ffmcWeightedChgPct) * 8, -7, 7) : 0;
   const smartBias = m.smartMoney ? m.smartMoney.smartBias : '';
   const fiiPriorCe = smartBias === 'BULLISH' ? 4 : smartBias === 'BEARISH' ? -4 : 0;
-  const p6Ce = clamp_(Math.round(50 + breadthRatio * 36 + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost > 5 ? 5 : 0) + fiiPriorCe), 0, 100);
-  const p6Pe = clamp_(Math.round(50 - breadthRatio * 36 + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost < -5 ? 5 : 0) - fiiPriorCe), 0, 100);
+  const fiiOptBias = m.smartMoney ? clamp_(((Number(m.smartMoney.fiiCallNet) || 0) - (Number(m.smartMoney.fiiPutNet) || 0)) / 50000 * 3, -3, 3) : 0;
+  const instCashBias = m.smartMoney ? clamp_(((Number(m.smartMoney.fiiCashNet) || 0) + (Number(m.smartMoney.diiCashNet) || 0)) / 2500 * 2, -2, 2) : 0;
+  const p6Ce = clamp_(Math.round(50 + breadthRatio * 34 + ffmcChgBoost + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost > 5 ? 5 : 0) + fiiPriorCe + fiiOptBias + instCashBias), 0, 100);
+  const p6Pe = clamp_(Math.round(50 - breadthRatio * 34 - ffmcChgBoost + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost < -5 ? 5 : 0) - fiiPriorCe - fiiOptBias - instCashBias), 0, 100);
 
   const weights = [0.25, 0.20, 0.15, 0.15, 0.15, 0.10];
   const spurtNote = m.oiSpurts && m.oiSpurts.highlights && m.oiSpurts.highlights.length ? ' | Spurts: ' + m.oiSpurts.highlights.slice(0, 3).join(',') : '';
@@ -2255,6 +2292,8 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
       if (leg.regime === 'SHORT BUILD') pickScore -= 14;
       else if (leg.regime === '⚡30s SQUEEZE' || leg.regime === '⚡5m SQUEEZE') pickScore += 6;
       else if (leg.regime === '🔥REVERSAL BUY') pickScore += 4;
+      if (leg.ivVsVwap >= 0.25) pickScore += 3;
+      else if (leg.ivVsVwap <= -0.50) pickScore -= 6;
       if (side === 'CE' && callWall.strike > 0 && row.strike >= callWall.strike) pickScore -= 8;
       if (side === 'PE' && putWall.strike > 0 && row.strike <= putWall.strike) pickScore -= 8;
 
@@ -2267,6 +2306,7 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
         ask: leg.ask,
         spreadPct: leg.spreadPct,
         iv: leg.iv,
+        ivVsVwap: leg.ivVsVwap || 0,
         delta: leg.delta,
         gamma: leg.gamma,
         thetaHr: leg.thetaHr,
@@ -2498,7 +2538,15 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       ? state.spot >= state.rangeMaxSpot + 5 * spotScale
       : state.spot <= state.rangeMinSpot - 5 * spotScale);
   const recentChopHysteresis = !wallBreak && currEr15 < 0.42 && !rangeBreak20m && lastChopMs > 0 && nowMs - lastChopMs <= 180000;
-  const choppyRegime = (rawChoppy && !wallBreak) || recentChopHysteresis;
+  const microChop5m = Boolean(
+    !wallBreak &&
+      !rangeBreak20m &&
+      state.chartMetrics &&
+      state.chartMetrics.er5m != null &&
+      Number(state.chartMetrics.er5m) < 0.26 &&
+      Number(state.chartMetrics.path5m || 0) >= 12 * spotScale
+  );
+  const choppyRegime = (rawChoppy && !wallBreak) || recentChopHysteresis || microChop5m;
   const ivCrushing =
     state.greekSummary &&
     state.greekSummary.ivVsVwap != null &&
@@ -2574,7 +2622,8 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
           c.regime === 'SHORT BUILD' ||
           c.spreadPct > cfg.maxSpreadPct ||
           c.ltp < 10 ||
-          c.d30Ltp < 0
+          c.d30Ltp < 0 ||
+          (!wallBreak && (c.ivVsVwap || 0) <= -0.50 && (state.dStraddle5m || 0) <= 0)
         ) {
           return false;
         }
