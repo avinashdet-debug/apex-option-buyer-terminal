@@ -155,6 +155,7 @@
     <div id="pickCe" class="pick">CE #1: --</div>
     <div id="pickPe" class="pick">PE #1: --</div>
     <div id="deepIntelBox" class="sub" style="margin-top:6px;color:#38bdf8">Deep NSE: --</div>
+    <div id="adjDecoderBox" class="sub" style="margin-top:4px;color:#34d399">30s Decoder: --</div>
     <div id="paperBox" class="sub" style="margin-top:4px;color:#cbd5e1">Paper: FLAT</div>
   </div>
 
@@ -339,9 +340,18 @@
       const ivVwapStr = fmtNum(s.ivVsVwap, 2);
       if (ivVwapStr !== null) intelParts.push('IV-VWAP ' + (Number(s.ivVsVwap) >= 0 ? '+' : '') + ivVwapStr + '%');
       if (s.ffmcUpPct != null && Number.isFinite(Number(s.ffmcUpPct))) intelParts.push('FFMC ' + Math.round(Number(s.ffmcUpPct)) + '%↑');
-      if (s.smartBias) intelParts.push('FII: ' + s.smartBias);
+      if (s.smartBias) intelParts.push('FII(EOD' + (s.smartDate ? ' ' + s.smartDate : '') + '): ' + s.smartBias);
+      if (Number(s.blockNetCr)) intelParts.push('InstBlk ' + (Number(s.blockNetCr) >= 0 ? '+' : '') + Number(s.blockNetCr).toFixed(0) + 'Cr');
+      if (Number(s.callsValCr) || Number(s.putsValCr)) intelParts.push('ActOpt ' + (Number(s.callsValCr) || 0) + '/' + (Number(s.putsValCr) || 0) + 'Cr');
       if (s.giftNifty && s.giftNifty !== '--') intelParts.push('GIFT ' + s.giftNifty);
       document.getElementById('deepIntelBox').textContent = intelParts.length ? ('Deep NSE: ' + intelParts.join(' | ')) : 'Deep NSE: --';
+
+      const decEl = document.getElementById('adjDecoderBox');
+      if (decEl) {
+        decEl.textContent = s.liveDecoder
+          ? ('30s Decoder (' + (s.liveDecoder.window || '5m') + '): ' + s.liveDecoder.regime + ' | Eff ' + (s.liveDecoder.oiEfficiencyPct ?? 0) + '% | ' + (s.liveDecoder.sweep || 'BALANCED'))
+          : '30s Decoder: Warming up...';
+      }
 
       const mtmVal = s.paper && Number.isFinite(Number(s.paper.mtmRs)) ? Math.round(Number(s.paper.mtmRs)) : 0;
       document.getElementById('paperBox').textContent = s.paper ? ('Paper: ' + (s.paper.status || 'FLAT') + ' | ' + (s.paper.contract || '--') + ' | MTM ₹' + mtmVal) : 'Paper: FLAT';

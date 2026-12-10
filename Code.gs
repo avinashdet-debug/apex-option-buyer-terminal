@@ -202,7 +202,8 @@ function startFreshDaySession_(targetYmd) {
     termSh.getRange('B2').setValue('READY');
     termSh.getRange('L2').setValue('#0');
     termSh.getRange('A29:N29').setValue('💼 PAPER ENGINE: FLAT | Contract: -- | Entry: 0 | Bid: 0 | Live MTM: Rs 0');
-    termSh.getRange('A30:N30').setValue('🧠 DEEP NSE INTEL | Fresh session ready — waiting for 09:15 IST live open...');
+    termSh.getRange('A30:N30').setWrap(true).setValue('🔎 LIVE 30s DECODER | Waiting for 09:15 IST open...\n🧠 DEEP NSE INTEL | Fresh session ready (D-1 FII/DII EOD baseline synced)');
+    try { termSh.setRowHeight(30, 38); } catch (rhErr) {}
   }
   [
     PROP_KEYS.PAPER_OPEN,
@@ -1698,6 +1699,10 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   });
   const chop = computeSpotChopMetrics_(history, spot, chartMetrics);
 
+  // Live 30s / 5m Institutional Order & Strike Adjustment Decoder
+  const has5mStrikeHist = Boolean(snap5m && snap5m.strikes && Object.keys(snap5m.strikes).length);
+  const liveDecoder = computeAdjustmentDecoder_(enriched, atmIdx, spot, has5mStrikeHist, nearSlice);
+
   // 6-Pillar Option Buyer Conviction Scoring
   const conviction = computeConvictionEngine_({
     spot: spot,
@@ -1735,6 +1740,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     oiSpurts: oiSpurts,
     smartMoney: smartMoney,
     liveInstFlow: liveInstFlow,
+    liveDecoder: liveDecoder,
   });
 
   // Top 3 CE & Top 3 PE Best Contracts for Option Buyers
@@ -1841,6 +1847,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     oiSpurts: oiSpurts,
     smartMoney: smartMoney,
     liveInstFlow: liveInstFlow,
+    liveDecoder: liveDecoder,
     conviction: conviction,
     picks: picks,
     enriched: enriched,
@@ -2000,6 +2007,9 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
       d30Ltp: 0,
       d30Oi: 0,
       d30Vol: 0,
+      d5mLtp: 0,
+      d5mOi: 0,
+      d5mVol: 0,
       regime: '--',
       buyerScore: 0,
     };
@@ -2053,6 +2063,7 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
   const d30Vol = prevLeg ? Math.max(0, vol - prevLeg.vol) : 0;
   const d5mLtp = prev5Leg ? ltp - prev5Leg.ltp : 0;
   const d5mOi = prev5Leg ? oi - prev5Leg.oi : 0;
+  const d5mVol = prev5Leg ? Math.max(0, vol - prev5Leg.vol) : 0;
 
   // Contract Buildup Regime (Session baseline + Intraday 30s/5m Squeeze + NSE OI Spurts)
   let regime = 'NEUTRAL';
@@ -2124,14 +2135,126 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
     d30Ltp: d30Ltp,
     d30Oi: d30Oi,
     d30Vol: d30Vol,
+    d5mLtp: d5mLtp,
+    d5mOi: d5mOi,
+    d5mVol: d5mVol,
     regime: regime,
     buyerScore: clamp_(Math.round(score), 0, 100),
   };
 }
 
 /* ========================================================================== */
-/* 7. 6-PILLAR CONVICTION ENGINE & STRIKE SELECTOR                            */
+/* 7. LIVE 30s ADJUSTMENT DECODER, 6-PILLAR CONVICTION & STRIKE SELECTOR      */
 /* ========================================================================== */
+
+function computeAdjustmentDecoder_(enriched, atmIdx, spot, has5mHist, nearSlice) {
+  const rows = (enriched || []).slice(Math.max(0, atmIdx - 10), Math.min((enriched || []).length, atmIdx + 11));
+  const use5m = Boolean(has5mHist && rows.some((r) => (r.ce && r.ce.d5mVol > 0) || (r.pe && r.pe.d5mVol > 0)));
+  const minLots = 20;
+  const strikeStepMin = Math.max(10, (spot || 25000) * 0.0005);
+
+  const analyzeSide = (sideKey) => {
+    let unwLots = 0, bldLots = 0, unwW = 0, bldW = 0, absDoi = 0, dVolSum = 0;
+    let squeezeLots = 0, writeLots = 0, longLots = 0;
+    let topUnw = { k: 0, lots: 0 }, topBld = { k: 0, lots: 0 };
+    rows.forEach((r) => {
+      const leg = r[sideKey];
+      if (!leg) return;
+      const dOi = use5m ? Number(leg.d5mOi) || 0 : Number(leg.d30Oi) || 0;
+      const dVol = use5m ? Number(leg.d5mVol) || 0 : Number(leg.d30Vol) || 0;
+      const dLtp = use5m ? Number(leg.d5mLtp) || 0 : Number(leg.d30Ltp) || 0;
+      absDoi += Math.abs(dOi);
+      dVolSum += dVol;
+      if (dOi < 0) {
+        const u = -dOi;
+        unwLots += u;
+        unwW += r.strike * u;
+        if (dLtp > 0) squeezeLots += u;
+        if (u > topUnw.lots) topUnw = { k: r.strike, lots: u };
+      } else if (dOi > 0) {
+        bldLots += dOi;
+        bldW += r.strike * dOi;
+        if (dLtp <= 0) writeLots += dOi;
+        else longLots += dOi;
+        if (dOi > topBld.lots) topBld = { k: r.strike, lots: dOi };
+      }
+    });
+    const unwAvg = unwLots > 0 ? unwW / unwLots : 0;
+    const bldAvg = bldLots > 0 ? bldW / bldLots : 0;
+    let action = 'BALANCED';
+    let bias = 0;
+    if (unwLots >= minLots && bldLots >= minLots && bldAvg > unwAvg + strikeStepMin) {
+      action = 'ROLL UP';
+      bias = 3.5;
+    } else if (unwLots >= minLots && bldLots >= minLots && bldAvg < unwAvg - strikeStepMin) {
+      action = 'ROLL DOWN';
+      bias = -3.5;
+    } else if (squeezeLots >= minLots * 2 && squeezeLots > writeLots * 1.3) {
+      action = 'SQUEEZE';
+      bias = sideKey === 'ce' ? 2.5 : -2.5;
+    } else if (writeLots >= minLots * 2 && writeLots > longLots * 1.4) {
+      action = 'WRITE';
+      bias = sideKey === 'ce' ? -1.5 : 1.5;
+    } else if (longLots >= minLots * 2) {
+      action = 'LONG BUY';
+      bias = sideKey === 'ce' ? 1.5 : -1.5;
+    }
+    const tag = (action === 'ROLL UP' || action === 'ROLL DOWN')
+      ? action + ' ' + topUnw.k + '->' + topBld.k
+      : action !== 'BALANCED' && (topBld.k || topUnw.k)
+        ? action + '@' + (action === 'SQUEEZE' ? topUnw.k : topBld.k)
+        : 'FLAT';
+    return { absDoi, dVolSum, action, bias, tag };
+  };
+
+  const ce = analyzeSide('ce');
+  const pe = analyzeSide('pe');
+  const totAbsDoi = ce.absDoi + pe.absDoi;
+  const totDVol = ce.dVolSum + pe.dVolSum;
+  const oiEfficiencyPct = totDVol >= 100 ? Math.min(100, Math.round((totAbsDoi / totDVol) * 100)) : 0;
+  const flowQuality = totDVol < 100 ? 'WARMING UP' : oiEfficiencyPct >= 14 ? 'COMMITTED' : oiEfficiencyPct >= 5 ? 'MIXED' : 'HFT CHURN';
+
+  let ceB = 0, ceS = 0, peB = 0, peS = 0, ceUp = 0, peUp = 0;
+  (nearSlice || []).forEach((r) => {
+    ceB += r.ce.totBuyQty || 0;
+    ceS += r.ce.totSellQty || 0;
+    peB += r.pe.totBuyQty || 0;
+    peS += r.pe.totSellQty || 0;
+    if (r.ce.d30Ltp > 0) ceUp++;
+    if (r.pe.d30Ltp > 0) peUp++;
+  });
+  const ceOb = ceS > 0 ? ceB / ceS : 1;
+  const peOb = peS > 0 ? peB / peS : 1;
+  const minSweepStrikes = Math.max(1, Math.min(3, Math.ceil((nearSlice || []).length / 4)));
+  const sweep = ceOb > 1.35 && peOb < 0.95 && ceUp >= minSweepStrikes
+    ? 'CE SWEEP'
+    : peOb > 1.35 && ceOb < 0.95 && peUp >= minSweepStrikes
+      ? 'PE SWEEP'
+      : 'BALANCED';
+
+  const adjBias = clamp_(ce.bias + pe.bias, -6, 6);
+  const parts = [];
+  if (ce.action !== 'BALANCED') parts.push('CE ' + ce.tag);
+  if (pe.action !== 'BALANCED') parts.push('PE ' + pe.tag);
+  const regime = flowQuality === 'HFT CHURN'
+    ? 'HFT CHURN (' + oiEfficiencyPct + '%)'
+    : parts.length ? parts.join(' + ') : flowQuality;
+  const summary = 'CE:' + ce.tag + ' | PE:' + pe.tag + ' | Eff:' + oiEfficiencyPct + '%(' + flowQuality + ') | ' + sweep;
+
+  return {
+    window: use5m ? '5m' : '30s',
+    ceAction: ce.action,
+    peAction: pe.action,
+    ceTag: ce.tag,
+    peTag: pe.tag,
+    oiEfficiencyPct: oiEfficiencyPct,
+    flowQuality: flowQuality,
+    sweep: sweep,
+    adjBias: adjBias,
+    regime: regime,
+    summary: summary,
+  };
+}
 
 function computeConvictionEngine_(m) {
   let ceShortCover = 0;
@@ -2173,8 +2296,9 @@ function computeConvictionEngine_(m) {
   const spurtBoost = clamp_(spurtDiff * 1.5, -5, 5);
   const undOiPct = m.oiSpurts && m.oiSpurts.underlying ? Number(m.oiSpurts.underlying.avgInOI) || 0 : 0;
   const undOiBoost = undOiPct >= 4 ? 2 : 0;
-  const p1Ce = clamp_(Math.round(50 + sessionNorm * 0.6 + freshNorm + (ceShortCover > peShortCover ? 10 + undOiBoost : 0) + netDeltaBonusCe + spurtBoost), 0, 100);
-  const p1Pe = clamp_(Math.round(50 - sessionNorm * 0.6 - freshNorm + (peShortCover > ceShortCover ? 10 + undOiBoost : 0) + netDeltaBonusPe - spurtBoost), 0, 100);
+  const adjBias = m.liveDecoder ? clamp_(Number(m.liveDecoder.adjBias) || 0, -6, 6) : 0;
+  const p1Ce = clamp_(Math.round(50 + sessionNorm * 0.6 + freshNorm + (ceShortCover > peShortCover ? 10 + undOiBoost : 0) + netDeltaBonusCe + spurtBoost + adjBias), 0, 100);
+  const p1Pe = clamp_(Math.round(50 - sessionNorm * 0.6 - freshNorm + (peShortCover > ceShortCover ? 10 + undOiBoost : 0) + netDeltaBonusPe - spurtBoost - adjBias), 0, 100);
 
   // Pillar 2 (20%): Spot-normalized Multi-Timeframe Velocity + Futures Open Drive + ORB-15m & Session H/L
   const spotScale = m.spot > 0 ? m.spot / 25000 : 1;
@@ -2248,11 +2372,13 @@ function computeConvictionEngine_(m) {
   const vannaNote = m.greekSummary && m.greekSummary.netVanna ? ' | Vanna: ' + fmtSigned_(m.greekSummary.netVanna, 4) : '';
   const ivVwapNote = m.greekSummary && m.greekSummary.atmCeIvVwap ? ' | IV-VWAP: ' + fmtSigned_(ivVsVwap, 2) + '%' : '';
   const ffmcNote = m.breadth.ffmcUpPct != null ? ' (' + Math.round(m.breadth.ffmcUpPct) + '%wt)' : '';
-  const fiiNote = m.smartMoney && m.smartMoney.partDate ? ' | FII Fut: ' + fmtLakh_(m.smartMoney.fiiFutIdxNet) : '';
+  const fiiNote = m.smartMoney && m.smartMoney.partDate ? ' | FII(EOD ' + m.smartMoney.partDate + '): ' + fmtLakh_(m.smartMoney.fiiFutIdxNet) : '';
+  const adjNote = m.liveDecoder && m.liveDecoder.regime ? ' | Adj: ' + m.liveDecoder.regime : '';
+  const effNote = m.liveDecoder && m.liveDecoder.oiEfficiencyPct > 0 ? ' | OI-Eff: ' + m.liveDecoder.oiEfficiencyPct + '% (' + m.liveDecoder.flowQuality + ')' : '';
   const pillars = [
-    { name: '1. Short-Covering & Squeeze Fuel', weight: '25%', ce: p1Ce, pe: p1Pe, note: 'PE ChgOI: ' + fmtLakh_(m.totalPeChgOi) + ' vs CE: ' + fmtLakh_(m.totalCeChgOi) + spurtNote },
+    { name: '1. Short-Covering & Squeeze Fuel', weight: '25%', ce: p1Ce, pe: p1Pe, note: 'PE ChgOI: ' + fmtLakh_(m.totalPeChgOi) + ' vs CE: ' + fmtLakh_(m.totalCeChgOi) + spurtNote + adjNote },
     { name: '2. 30s Velocity & Spot/Fut Momentum', weight: '20%', ce: p2Ce, pe: p2Pe, note: '5m Δ: ' + fmtSigned_(m.dSpot5m || 0, 1) + ' | Fut Range: ' + Math.round(m.futObj.dayRangePos || 50) + '%' + orbStatus },
-    { name: '3. Orderbook Imbalance & Vol Burst', weight: '15%', ce: p3Ce, pe: p3Pe, note: 'CE Bid/Ask: ' + ceImb.toFixed(2) + 'x | PE Bid/Ask: ' + peImb.toFixed(2) + 'x' },
+    { name: '3. Orderbook Imbalance & Vol Burst', weight: '15%', ce: p3Ce, pe: p3Pe, note: 'CE Bid/Ask: ' + ceImb.toFixed(2) + 'x | PE Bid/Ask: ' + peImb.toFixed(2) + 'x' + effNote },
     { name: '4. Dealer GEX & OI Wall Clearance', weight: '15%', ce: p4Ce, pe: p4Pe, note: 'GEX: ' + m.totalNetGex.toFixed(1) + 'Cr | Call ' + m.callWall.strike + ' | Put ' + m.putWall.strike + vannaNote + (m.wallAlert ? ' | ' + m.wallAlert : '') },
     { name: '5. IV Skew & Gamma/Theta Efficiency', weight: '15%', ce: p5Ce, pe: p5Pe, note: 'Best Γ/|Θ| CE: ' + ceMaxGt.toFixed(1) + ' vs PE: ' + peMaxGt.toFixed(1) + ivVwapNote },
     { name: '6. Market Breadth & Multi-Index Cue', weight: '10%', ce: p6Ce, pe: p6Pe, note: (m.breadth.indexName || 'MKT') + ' A/D: ' + adv + '/' + dec + ffmcNote + ' | VIX: ' + m.vix.last.toFixed(2) + fiiNote },
@@ -2905,27 +3031,33 @@ function renderTerminalSheet_(ctx) {
       Math.round(ctx.paperSummary.mtmRs)
   );
 
-  // Row 30: Deep NSE Institutional Intel Strip (stays cleanly above Row 31 charts!)
+  // Row 30: Live 30s Adjustment Decoder (Line 1) + D-1 EOD FII/DII & Deep NSE Intel (Line 2) — stays cleanly above Row 31 charts!
   try {
     const r30 = sh.getRange('A30:N30');
     if (!sh.getRange('A30').isPartOfMerge()) {
       r30.merge();
-      sh.setRowHeight(30, 22);
     }
+    r30.setWrap(true);
+    try { sh.setRowHeight(30, 38); } catch (rhErr) {}
+    const decLine = ctx.liveDecoder
+      ? '🔎 LIVE DECODER (' + ctx.liveDecoder.window + '): ' + ctx.liveDecoder.summary
+      : '🔎 LIVE DECODER: Warming up 30s/5m strike deltas...';
     const parts = [];
     if (ctx.smartMoney && ctx.smartMoney.partDate) {
       const fiiVolTag = ctx.smartMoney.fiiFutIdxVolNet ? ' (Vol ' + fmtLakh_(ctx.smartMoney.fiiFutIdxVolNet) + ')' : '';
       const stkTag = ctx.smartMoney.fiiFutStkNet ? ' | StkFut: ' + fmtLakh_(ctx.smartMoney.fiiFutStkNet) : '';
       parts.push(
-        'FII IdxFut: ' + fmtLakh_(ctx.smartMoney.fiiFutIdxNet) + fiiVolTag +
+        'EOD FII/DII (' + ctx.smartMoney.partDate + '): IdxFut ' + fmtLakh_(ctx.smartMoney.fiiFutIdxNet) + fiiVolTag +
         stkTag +
         ' (' + ctx.smartMoney.smartBias + ')' +
-        ' | Cash FII/DII: ' + fmtSigned_(ctx.smartMoney.fiiCashNet, 0) + '/' + fmtSigned_(ctx.smartMoney.diiCashNet, 0) + 'Cr'
+        ' | Cash: ' + fmtSigned_(ctx.smartMoney.fiiCashNet, 0) + '/' + fmtSigned_(ctx.smartMoney.diiCashNet, 0) + 'Cr'
       );
     }
     if (ctx.liveInstFlow) {
-      const blkStr = ctx.liveInstFlow.blockCount ? 'BlkNet: ' + fmtSigned_(ctx.liveInstFlow.blockNetCr, 0) + 'Cr' + (ctx.liveInstFlow.topBlock ? ' (' + ctx.liveInstFlow.topBlock + ')' : '') : '';
-      const actStr = ctx.liveInstFlow.topActiveCe || ctx.liveInstFlow.topActivePe ? 'ActCE/PE: ' + (ctx.liveInstFlow.topActiveCe || '--') + ' / ' + (ctx.liveInstFlow.topActivePe || '--') : '';
+      const blkStr = ctx.liveInstFlow.blockCount ? 'InstBlk: ' + fmtSigned_(ctx.liveInstFlow.blockNetCr, 0) + 'Cr' + (ctx.liveInstFlow.topBlock ? ' (' + ctx.liveInstFlow.topBlock + ')' : '') : '';
+      const actStr = (ctx.liveInstFlow.callsValCr || ctx.liveInstFlow.putsValCr)
+        ? 'ActOpt CE/PE: ' + (ctx.liveInstFlow.callsValCr || 0) + '/' + (ctx.liveInstFlow.putsValCr || 0) + 'Cr'
+        : (ctx.liveInstFlow.topActiveCe || ctx.liveInstFlow.topActivePe ? 'ActCE/PE: ' + (ctx.liveInstFlow.topActiveCe || '--') + ' / ' + (ctx.liveInstFlow.topActivePe || '--') : '');
       if (blkStr || actStr) parts.push([blkStr, actStr].filter(Boolean).join(' | '));
     }
     if (ctx.greekSummary && ctx.greekSummary.atmCeIvVwap) {
@@ -2940,7 +3072,7 @@ function renderTerminalSheet_(ctx) {
     if (ctx.smartMoney && ctx.smartMoney.banList && ctx.smartMoney.banList.length) {
       parts.push('F&O Ban: ' + ctx.smartMoney.banList.join(','));
     }
-    const intelLine = parts.length ? '🧠 DEEP NSE INTEL | ' + parts.join(' | ') : '🧠 DEEP NSE INTEL | Waiting for exchange Greeks & FII telemetry...';
+    const intelLine = decLine + '\n' + (parts.length ? '🧠 DEEP NSE INTEL | ' + parts.join(' | ') : '🧠 DEEP NSE INTEL | Waiting for exchange Greeks & FII telemetry...');
     r30.setValue(intelLine).setBackground('#0f172a').setFontColor('#38bdf8').setFontWeight('bold').setFontSize(9);
   } catch (r30Err) {}
 }
@@ -3125,7 +3257,7 @@ function renderRadarSheet_(ctx) {
     const hdr53 = sh.getRange('A53:L53');
     if (!sh.getRange('A53').isPartOfMerge()) hdr53.merge();
     hdr53
-      .setValue('D. DEEP NSE SMART MONEY POSITIONING (FII/PRO/CLIENT), HEAVYWEIGHTS & OI SPURTS')
+      .setValue('D. SMART MONEY (D-1 EOD), LIVE INST FLOW & 30s ADJUSTMENT DECODER')
       .setBackground('#1e1b4b')
       .setFontColor('#ffffff')
       .setFontWeight('bold')
@@ -3137,19 +3269,19 @@ function renderRadarSheet_(ctx) {
     const sm = ctx.smartMoney;
     if (sm && sm.partDate) {
       smRows.push([
-        'Participant OI (' + sm.partDate + ')',
+        'FII/DII EOD (' + sm.partDate + ')',
         'FII IdxFut: ' + fmtLakh_(sm.fiiFutIdxNet),
         'FII CE/PE: ' + fmtLakh_(sm.fiiCallNet) + ' / ' + fmtLakh_(sm.fiiPutNet),
         'Pro IdxFut: ' + fmtLakh_(sm.proFutIdxNet),
         'Client IdxFut: ' + fmtLakh_(sm.clientFutIdxNet),
-        'Smart Bias: ' + sm.smartBias + ' | Cash FII/DII (' + (sm.cashDate || '--') + '): ' + fmtSigned_(sm.fiiCashNet, 0) + ' / ' + fmtSigned_(sm.diiCashNet, 0) + ' Cr',
+        'EOD Baseline (D-1): ' + sm.smartBias + ' | Cash FII/DII (' + (sm.cashDate || '--') + '): ' + fmtSigned_(sm.fiiCashNet, 0) + ' / ' + fmtSigned_(sm.diiCashNet, 0) + ' Cr',
         '', '', '', '', '', '',
       ]);
     }
     if (ctx.indicesInfo.breadth.topDrivers && ctx.indicesInfo.breadth.topDrivers.length) {
       const dr = ctx.indicesInfo.breadth.topDrivers;
       smRows.push([
-        'Constituent Weights (' + (ctx.indicesInfo.breadth.indexName || 'NIFTY 50') + ')',
+        'Constituent Weights (' + (ctx.indicesInfo.breadth.indexName || 'NIFTY 50') + ' LIVE)',
         'A/D: ' + ctx.indicesInfo.breadth.advances + '/' + ctx.indicesInfo.breadth.declines,
         'FFMC Green: ' + Math.round(ctx.indicesInfo.breadth.ffmcUpPct || 50) + '%',
         'Wt Chg%: ' + fmtSigned_(ctx.indicesInfo.breadth.ffmcWeightedChgPct || 0, 2) + '%',
@@ -3161,7 +3293,7 @@ function renderRadarSheet_(ctx) {
     if (ctx.oiSpurts) {
       const q = ctx.oiSpurts.quadCounts || {};
       smRows.push([
-        'NSE OI Spurts (' + (ctx.oiSpurts.ts || '--') + ')',
+        'NSE OI Spurts (LIVE ' + (ctx.oiSpurts.ts || '--') + ')',
         'RR(LongBld): ' + (q.RR || 0),
         'SR(ShortCov): ' + (q.SR || 0),
         'RS(ShortBld): ' + (q.RS || 0),
@@ -3174,9 +3306,9 @@ function renderRadarSheet_(ctx) {
       const li = ctx.liveInstFlow || {};
       smRows.push([
         'Live Inst Flow (' + (li.asOnDate || (sm && sm.volAsOf) || '--') + ')',
-        'Blk Net: ' + fmtSigned_(li.blockNetCr || 0, 1) + 'Cr',
-        'FII FutVol: ' + fmtLakh_(sm ? sm.fiiFutIdxVolNet : 0),
-        'FII StkFut: ' + fmtLakh_(sm ? sm.fiiFutStkNet : 0),
+        'InstBlk: ' + fmtSigned_(li.blockNetCr || 0, 1) + 'Cr',
+        'BlkGross: ' + (li.blockGrossCr || 0) + 'Cr',
+        'FII StkFut(EOD): ' + fmtLakh_(sm ? sm.fiiFutStkNet : 0),
         'F&O AvgTrd: Rs ' + (li.foAvgTrade || 0),
         (li.topBlock ? 'Top Block: ' + li.topBlock + ' | ' : '') +
         (li.callsValCr || li.putsValCr ? 'ActOpt CE/PE: ' + (li.callsValCr || 0) + '/' + (li.putsValCr || 0) + 'Cr | ' : '') +
@@ -3184,29 +3316,41 @@ function renderRadarSheet_(ctx) {
         '', '', '', '', '', '',
       ]);
     }
-    while (smRows.length < 5) {
+    if (ctx.liveDecoder) {
+      const ld = ctx.liveDecoder;
+      smRows.push([
+        '🔎 30s Adj Decoder (' + ld.window + ' LIVE)',
+        'Regime: ' + ld.regime,
+        'CE: ' + ld.ceTag,
+        'PE: ' + ld.peTag,
+        'OI Eff: ' + ld.oiEfficiencyPct + '% (' + ld.flowQuality + ')',
+        ld.summary + ' | Orderbook: ' + ld.sweep,
+        '', '', '', '', '', '',
+      ]);
+    }
+    while (smRows.length < 6) {
       smRows.push(['--', '--', '--', '--', '--', '--', '', '', '', '', '', '']);
     }
     sh.getRange(54, 1, smRows.length, 12).setValues(smRows).setFontSize(9);
     sh.getRange(54, 1, 1, 12).setBackground('#1e293b').setFontColor('#e2e8f0').setFontWeight('bold');
     const props = ctx.props || PropertiesService.getScriptProperties();
-    const needsRadarLayout = props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v21';
-    for (let mr = 54; mr <= 58; mr++) {
+    const needsRadarLayout = props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v22';
+    for (let mr = 54; mr <= 59; mr++) {
       if (!sh.getRange(mr, 6).isPartOfMerge()) {
         sh.getRange(mr, 6, 1, 7).merge();
       }
     }
-    sh.getRange(55, 1, 4, 12).setHorizontalAlignment('left').setVerticalAlignment('middle');
-    sh.getRange(55, 6, 4, 7).setWrap(true);
+    sh.getRange(55, 1, 5, 12).setHorizontalAlignment('left').setVerticalAlignment('middle');
+    sh.getRange(55, 6, 5, 7).setWrap(true);
     if (needsRadarLayout) {
       sh.setColumnWidth(1, 225);
       sh.setColumnWidths(2, 4, 145);
       sh.setColumnWidth(11, 195);
       sh.setColumnWidth(12, 265);
-      for (let hr = 55; hr <= 58; hr++) {
+      for (let hr = 55; hr <= 59; hr++) {
         sh.setRowHeight(hr, 24);
       }
-      props.setProperty(PROP_KEYS.LAYOUT_VER, 'v21');
+      props.setProperty(PROP_KEYS.LAYOUT_VER, 'v22');
     }
   } catch (smErr) {}
 }
@@ -3656,10 +3800,23 @@ function buildUiStateSummary_(ctx) {
     ivVsVwap: ctx.greekSummary ? ctx.greekSummary.ivVsVwap : null,
     ffmcUpPct: ctx.indicesInfo.breadth.ffmcUpPct,
     smartBias: ctx.smartMoney ? ctx.smartMoney.smartBias : 'NEUTRAL',
+    smartDate: ctx.smartMoney ? (ctx.smartMoney.partDate || ctx.smartMoney.cashDate || '') : '',
     fiiFutIdxNet: ctx.smartMoney ? ctx.smartMoney.fiiFutIdxNet : 0,
     fiiFutStkNet: ctx.smartMoney ? ctx.smartMoney.fiiFutStkNet : 0,
     fiiFutIdxVolNet: ctx.smartMoney ? ctx.smartMoney.fiiFutIdxVolNet : 0,
     blockNetCr: ctx.liveInstFlow ? ctx.liveInstFlow.blockNetCr : 0,
+    callsValCr: ctx.liveInstFlow ? ctx.liveInstFlow.callsValCr : 0,
+    putsValCr: ctx.liveInstFlow ? ctx.liveInstFlow.putsValCr : 0,
+    liveDecoder: ctx.liveDecoder ? {
+      window: ctx.liveDecoder.window,
+      regime: ctx.liveDecoder.regime,
+      ceTag: ctx.liveDecoder.ceTag,
+      peTag: ctx.liveDecoder.peTag,
+      oiEfficiencyPct: ctx.liveDecoder.oiEfficiencyPct,
+      flowQuality: ctx.liveDecoder.flowQuality,
+      sweep: ctx.liveDecoder.sweep,
+      summary: ctx.liveDecoder.summary,
+    } : null,
     topCe: ctx.picks.ce[0] || null,
     topPe: ctx.picks.pe[0] || null,
     paper: ctx.paperSummary,

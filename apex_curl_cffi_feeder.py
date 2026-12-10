@@ -473,6 +473,16 @@ def _extract_gift_nifty(raw_gift: dict | None) -> dict | None:
     }
 
 
+_INST_CLIENT_RE = re.compile(
+    r"\b(FUND|MUTUAL|MF|FPI|FII|PENSION|RETIREMENT|INSURANCE|SOVEREIGN|AUTHORITY|"
+    r"BLACKROCK|VANGUARD|FIDELITY|GOLDMAN|MORGAN|JPMORGAN|CITI|NOMURA|UBS|HSBC|BNP|"
+    r"CLSA|MACQUARIE|BARCLAYS|DEUTSCHE|SOCIETE|GIC|TEMASEK|ADIA|NORGES|CPPIB|"
+    r"SBI|HDFC|ICICI|NIPPON|KOTAK|AXIS|MIRAE|DSP|MOTILAL|EDELWEISS|INVESCO|FRANKLIN|"
+    r"PGIM|ABERDEEN|CAPITAL|ASSET|ADVISORS|PARTNERS|TRUST|SICAV|LP|LLC|PLC)\b",
+    re.I,
+)
+
+
 def _extract_live_inst_flow(
     raw_ld: dict | None,
     raw_mau: dict | None,
@@ -481,11 +491,13 @@ def _extract_live_inst_flow(
     raw_turn: dict | None,
     symbol: str,
 ) -> dict | None:
-    """Summarize live intraday institutional footprints: Block/Bulk deals, active F&O turnover, calls vs puts value & ticket size."""
+    """Summarize live intraday institutional footprints: Fund/FPI Block/Bulk net, active F&O turnover, calls vs puts value & ticket size."""
     block_buy_cr, block_sell_cr = 0.0, 0.0
+    inst_buy_cr, inst_sell_cr = 0.0, 0.0
     block_cnt, bulk_cnt = 0, 0
-    top_block = ""
-    top_block_val = 0.0
+    top_block, top_inst_block = "", ""
+    top_block_val, top_inst_val = 0.0, 0.0
+
     for item in (raw_ld or {}).get("BLOCK_DEALS_DATA") or []:
         if not isinstance(item, dict):
             continue
@@ -496,17 +508,43 @@ def _extract_live_inst_flow(
             continue
         block_cnt += 1
         bs = str(item.get("buySell") or "").upper()
+        is_inst = bool(_INST_CLIENT_RE.search(str(item.get("clientName") or "")))
         if "BUY" in bs:
             block_buy_cr += val_cr
+            if is_inst:
+                inst_buy_cr += val_cr
         elif "SELL" in bs:
             block_sell_cr += val_cr
+            if is_inst:
+                inst_sell_cr += val_cr
+        tag = f"{str(item.get('symbol') or '').upper()} {bs or 'DEAL'} {val_cr:.1f}Cr"
+        if is_inst and val_cr > top_inst_val:
+            top_inst_val = val_cr
+            top_inst_block = tag
         if val_cr > top_block_val:
             top_block_val = val_cr
-            top_block = f"{str(item.get('symbol') or '').upper()} {bs or 'DEAL'} {val_cr:.1f}Cr"
+            top_block = tag
 
     for item in (raw_ld or {}).get("BULK_DEALS_DATA") or []:
-        if isinstance(item, dict) and _num(item.get("qty"), 0.0) > 0:
-            bulk_cnt += 1
+        if not isinstance(item, dict):
+            continue
+        qty = _num(item.get("qty"), 0.0)
+        watp = _num(item.get("watp"), 0.0)
+        if qty <= 0:
+            continue
+        bulk_cnt += 1
+        val_cr = (qty * watp) / 1e7
+        if val_cr > 0 and _INST_CLIENT_RE.search(str(item.get("clientName") or "")):
+            bs = str(item.get("buySell") or "").upper()
+            if "BUY" in bs:
+                inst_buy_cr += val_cr
+            elif "SELL" in bs:
+                inst_sell_cr += val_cr
+
+    block_gross_cr = round(max(block_buy_cr, block_sell_cr), 1)
+    inst_net_cr = round(inst_buy_cr - inst_sell_cr, 1)
+    if inst_net_cr == 0.0:
+        inst_net_cr = 0.0
 
     sym_up = symbol.strip().upper()
     sym_fut_cr, sym_opt_cr = 0.0, 0.0
@@ -523,11 +561,20 @@ def _extract_live_inst_flow(
         if usym and len(top_underlyings) < 4:
             top_underlyings.append(f"{usym}:{round(t_cr)}Cr")
 
-    def _sum_opt_contracts(raw_snap: dict | None) -> tuple[float, str]:
+    def _sum_opt_contracts(raw_snap: dict | None) -> tuple[float, int, str]:
         tot_cr = 0.0
+        tot_lots = 0
         top_str = ""
         top_v = 0.0
-        rows = (raw_snap or {}).get("data") or []
+        rows: list = []
+        if isinstance(raw_snap, dict):
+            for bucket in ("OPTIDX", "OPTSTK", "volume", "value"):
+                sub = raw_snap.get(bucket)
+                if isinstance(sub, dict) and isinstance(sub.get("data"), list):
+                    rows = sub["data"]
+                    break
+            if not rows and isinstance(raw_snap.get("data"), list):
+                rows = raw_snap["data"]
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -536,18 +583,18 @@ def _extract_live_inst_flow(
                 continue
             v_cr = _num(r.get("totalTurnover") or r.get("value") or r.get("turnover"), 0.0) / 1e7
             if v_cr <= 0:
-                # Some snapshots report premiumTurnover/totalTurnover in Lakhs
                 v_cr = _num(r.get("premiumTurnover"), 0.0) / 100.0
             tot_cr += v_cr
+            tot_lots += int(_num(r.get("numberOfContractsTraded"), 0))
             if v_cr > top_v:
                 top_v = v_cr
                 k = _strike_key(r.get("strikePrice"))
                 if k:
                     top_str = f"{k} ({v_cr:.0f}Cr)"
-        return round(tot_cr, 1), top_str
+        return round(tot_cr, 1), tot_lots, top_str
 
-    calls_cr, top_ce = _sum_opt_contracts(raw_calls)
-    puts_cr, top_pe = _sum_opt_contracts(raw_puts)
+    calls_cr, calls_lots, top_ce = _sum_opt_contracts(raw_calls)
+    puts_cr, puts_lots, top_pe = _sum_opt_contracts(raw_puts)
 
     eq_avg_trade, fo_avg_trade = 0, 0
     for seg in ((raw_turn or {}).get("data") or {}).get("data") or []:
@@ -567,13 +614,18 @@ def _extract_live_inst_flow(
         "bulkCount": bulk_cnt,
         "blockBuyCr": round(block_buy_cr, 1),
         "blockSellCr": round(block_sell_cr, 1),
-        "blockNetCr": round(block_buy_cr - block_sell_cr, 1),
-        "topBlock": top_block,
+        "blockGrossCr": block_gross_cr,
+        "instBuyCr": round(inst_buy_cr, 1),
+        "instSellCr": round(inst_sell_cr, 1),
+        "blockNetCr": inst_net_cr,
+        "topBlock": top_inst_block or top_block,
         "symFutCr": sym_fut_cr,
         "symOptCr": sym_opt_cr,
         "topUnderlyings": top_underlyings,
         "callsValCr": calls_cr,
         "putsValCr": puts_cr,
+        "callsContracts": calls_lots,
+        "putsContracts": puts_lots,
         "callsPutValRatio": round(calls_cr / puts_cr, 2) if puts_cr > 0 else 1.0,
         "topActiveCe": top_ce,
         "topActivePe": top_pe,
@@ -1185,8 +1237,11 @@ class NseCurlClient:
                 except Exception:
                     pass
                 try:
-                    raw_calls = self.get_json("/api/snapshot-derivatives-equity?index=calls-index", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-contracts")
-                    raw_puts = self.get_json("/api/snapshot-derivatives-equity?index=puts-index", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-contracts")
+                    is_eq_opt = asset_type.strip().lower().startswith("equit")
+                    ce_q = "calls-stocks-vol" if is_eq_opt else "calls-index-vol"
+                    pe_q = "puts-stocks-vol" if is_eq_opt else "puts-index-vol"
+                    raw_calls = self.get_json(f"/api/snapshot-derivatives-equity?index={ce_q}", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-contracts")
+                    raw_puts = self.get_json(f"/api/snapshot-derivatives-equity?index={pe_q}", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-contracts")
                 except Exception:
                     pass
                 try:
@@ -1596,7 +1651,7 @@ def main():
             f"| Greeks={len(b.get('greekLookup') or {})} (IV-VWAP={gs.get('ivVsVwap')}) "
             f"| Const={cs.get('advances')}/{cs.get('declines')} FFMC-Up={cs.get('ffmcUpPct')}% "
             f"| ChartER15={cm.get('er15m')} ORB={cm.get('orb15Low')}-{cm.get('orb15High')} "
-            f"| Spurts={len(sp.get('strikeTags') or {})} FII-Cash={sm.get('fiiCashNet')} BlkNet={li.get('blockNetCr')}Cr"
+            f"| Spurts={len(sp.get('strikeTags') or {})} FII-Cash={sm.get('fiiCashNet')} InstBlk={li.get('blockNetCr')}Cr ActOpt={li.get('callsValCr')}/{li.get('putsValCr')}Cr"
         )
         return
 

@@ -297,6 +297,10 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   const needChart = isChartEligible && (!cachedChart || (Date.now() - cachedChart.at) > 90000);
   const needInst = !window.__apexInstCache || (Date.now() - window.__apexInstCache.at) > 60000;
 
+  const isEqOpt = cfg.assetType.toLowerCase().startsWith('equit');
+  const ceQ = isEqOpt ? 'calls-stocks-vol' : 'calls-index-vol';
+  const peQ = isEqOpt ? 'puts-stocks-vol' : 'puts-index-vol';
+
   const tasks = [
     fetchJson(ocUrl),
     fetchJson('/api/allIndices').catch(() => null),
@@ -312,9 +316,11 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     needInst ? fetchJson('/api/snapshot-capital-market-largedeal').catch(() => null) : Promise.resolve(null),
     needInst ? fetchJson('/api/live-analysis-most-active-underlying').catch(() => null) : Promise.resolve(null),
     needInst ? fetchJson('/api/NextApi/apiClient?functionName=getMarketTurnover').catch(() => null) : Promise.resolve(null),
+    needInst ? fetchJson('/api/snapshot-derivatives-equity?index=' + ceQ).catch(() => null) : Promise.resolve(null),
+    needInst ? fetchJson('/api/snapshot-derivatives-equity?index=' + peQ).catch(() => null) : Promise.resolve(null),
   ];
 
-  const [rawOc, rawIndices, marketStatus, futures, rawGreeks, rawMw, rawChart, rawSpC, rawSpU, rawGift, rawFiiDii, rawLd, rawMau, rawTurn] = await Promise.all(tasks);
+  const [rawOc, rawIndices, marketStatus, futures, rawGreeks, rawMw, rawChart, rawSpC, rawSpU, rawGift, rawFiiDii, rawLd, rawMau, rawTurn, rawCallsVol, rawPutsVol] = await Promise.all(tasks);
 
   const spot = Number((rawOc && rawOc.records && rawOc.records.underlyingValue) || 0);
   const fRows = (rawOc && rawOc.filtered && rawOc.filtered.data) || (rawOc && rawOc.records && rawOc.records.data) || [];
@@ -518,17 +524,52 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   }}
 
   let liveInstFlow = window.__apexInstCache ? window.__apexInstCache.data : null;
-  if (needInst && (rawLd || rawMau || rawTurn)) {{
-    let blkBuy = 0, blkSell = 0, blkCnt = 0, topBlk = '', topBlkVal = 0;
+  if (needInst && (rawLd || rawMau || rawTurn || rawCallsVol || rawPutsVol)) {{
+    const instRe = /\b(FUND|MUTUAL|MF|FPI|FII|PENSION|RETIREMENT|INSURANCE|SOVEREIGN|AUTHORITY|BLACKROCK|VANGUARD|FIDELITY|GOLDMAN|MORGAN|JPMORGAN|CITI|NOMURA|UBS|HSBC|BNP|CLSA|MACQUARIE|BARCLAYS|DEUTSCHE|SOCIETE|GIC|TEMASEK|ADIA|NORGES|CPPIB|SBI|HDFC|ICICI|NIPPON|KOTAK|AXIS|MIRAE|DSP|MOTILAL|EDELWEISS|INVESCO|FRANKLIN|PGIM|ABERDEEN|CAPITAL|ASSET|ADVISORS|PARTNERS|TRUST|SICAV|LP|LLC|PLC)\b/i;
+    let blkBuy = 0, blkSell = 0, instBuy = 0, instSell = 0, blkCnt = 0, bulkCnt = 0, topBlk = '', topBlkVal = 0, topInst = '', topInstVal = 0;
     ((rawLd && rawLd.BLOCK_DEALS_DATA) || []).forEach((it) => {{
       const vCr = ((Number(it.qty) || 0) * (Number(it.watp) || 0)) / 1e7;
       if (vCr <= 0) return;
       blkCnt++;
       const bs = String(it.buySell || '').toUpperCase();
-      if (bs.includes('BUY')) blkBuy += vCr; else if (bs.includes('SELL')) blkSell += vCr;
-      if (vCr > topBlkVal) {{ topBlkVal = vCr; topBlk = String(it.symbol || '').toUpperCase() + ' ' + (bs || 'DEAL') + ' ' + vCr.toFixed(1) + 'Cr'; }}
+      const isInst = instRe.test(String(it.clientName || ''));
+      if (bs.includes('BUY')) {{ blkBuy += vCr; if (isInst) instBuy += vCr; }}
+      else if (bs.includes('SELL')) {{ blkSell += vCr; if (isInst) instSell += vCr; }}
+      const tag = String(it.symbol || '').toUpperCase() + ' ' + (bs || 'DEAL') + ' ' + vCr.toFixed(1) + 'Cr';
+      if (isInst && vCr > topInstVal) {{ topInstVal = vCr; topInst = tag; }}
+      if (vCr > topBlkVal) {{ topBlkVal = vCr; topBlk = tag; }}
+    }});
+    ((rawLd && rawLd.BULK_DEALS_DATA) || []).forEach((it) => {{
+      const vCr = ((Number(it.qty) || 0) * (Number(it.watp) || 0)) / 1e7;
+      if ((Number(it.qty) || 0) <= 0) return;
+      bulkCnt++;
+      if (vCr > 0 && instRe.test(String(it.clientName || ''))) {{
+        const bs = String(it.buySell || '').toUpperCase();
+        if (bs.includes('BUY')) instBuy += vCr; else if (bs.includes('SELL')) instSell += vCr;
+      }}
     }});
     const topUnderlyings = ((rawMau && rawMau.data) || []).slice(0, 4).map((u) => String(u.symbol || '').toUpperCase() + ':' + Math.round((Number(u.totTurnover) || 0) / 1e7) + 'Cr');
+    const sumOptVol = (rawSnap) => {{
+      let rows = [];
+      if (rawSnap && typeof rawSnap === 'object') {{
+        for (const bk of ['OPTIDX', 'OPTSTK', 'volume', 'value']) {{
+          if (rawSnap[bk] && Array.isArray(rawSnap[bk].data)) {{ rows = rawSnap[bk].data; break; }}
+        }}
+        if (!rows.length && Array.isArray(rawSnap.data)) rows = rawSnap.data;
+      }}
+      let totCr = 0, totLots = 0, topStr = '', topV = 0;
+      rows.forEach((r) => {{
+        if (!r || String(r.underlying || r.symbol || '').toUpperCase() !== cfg.symbol) return;
+        let vCr = (Number(r.totalTurnover || r.value || r.turnover) || 0) / 1e7;
+        if (vCr <= 0) vCr = (Number(r.premiumTurnover) || 0) / 100;
+        totCr += vCr;
+        totLots += Number(r.numberOfContractsTraded) || 0;
+        if (vCr > topV && r.strikePrice != null) {{ topV = vCr; topStr = Number(r.strikePrice) + ' (' + Math.round(vCr) + 'Cr)'; }}
+      }});
+      return [Number(totCr.toFixed(1)), totLots, topStr];
+    }};
+    const [callsCr, callsLots, topActiveCe] = sumOptVol(rawCallsVol);
+    const [putsCr, putsLots, topActivePe] = sumOptVol(rawPutsVol);
     let eqAvg = 0, foAvg = 0;
     (((rawTurn && rawTurn.data && rawTurn.data.data) || [])).forEach((seg) => {{
       const nm = String(seg.segment || '').toLowerCase();
@@ -538,11 +579,22 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     liveInstFlow = {{
       asOnDate: (rawLd && rawLd.as_on_date) || '',
       blockCount: blkCnt,
+      bulkCount: bulkCnt,
       blockBuyCr: Number(blkBuy.toFixed(1)),
       blockSellCr: Number(blkSell.toFixed(1)),
-      blockNetCr: Number((blkBuy - blkSell).toFixed(1)),
-      topBlock: topBlk,
+      blockGrossCr: Number(Math.max(blkBuy, blkSell).toFixed(1)),
+      instBuyCr: Number(instBuy.toFixed(1)),
+      instSellCr: Number(instSell.toFixed(1)),
+      blockNetCr: Number((instBuy - instSell).toFixed(1)),
+      topBlock: topInst || topBlk,
       topUnderlyings,
+      callsValCr: callsCr,
+      putsValCr: putsCr,
+      callsContracts: callsLots,
+      putsContracts: putsLots,
+      callsPutValRatio: putsCr > 0 ? Number((callsCr / putsCr).toFixed(2)) : 1.0,
+      topActiveCe,
+      topActivePe,
       eqAvgTrade: eqAvg,
       foAvgTrade: foAvg,
     }};
