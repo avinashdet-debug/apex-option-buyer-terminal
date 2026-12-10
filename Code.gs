@@ -920,9 +920,12 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   try { sh.setRowHeight(30, 40); } catch (r30H) {}
   sh.getRange('A21:N29').setBorder(true, true, true, true, true, true, '#cbd5e1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Screen-fitted widths so A..N stay legible without excessive horizontal scrolling
-  const widths = [195, 88, 92, 85, 98, 108, 108, 72, 108, 86, 98, 112, 95, 145];
+  // Screen-fitted widths (total 1491px) so Col A pillars (225px) & Col K headers (114px) never clip
+  const widths = [225, 84, 88, 82, 95, 102, 102, 68, 105, 84, 114, 108, 92, 142];
   widths.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
+  sh.getRange('A2:N2').setWrap(true);
+  sh.getRange('A6:N10').setWrap(true);
+  sh.getRange('A14:A19').setWrap(true);
 
   rebuildTerminalCharts_(sh, radarSh, tapeSh);
   sh.setFrozenRows(3);
@@ -989,10 +992,12 @@ function upgradeTerminalVisuals() {
   const paper = ss.getSheetByName(SHEET_NAMES.PAPER);
 
   if (term) {
-    const widths = [195, 88, 92, 85, 98, 108, 108, 72, 108, 86, 98, 112, 95, 145];
+    const widths = [225, 84, 88, 82, 95, 102, 102, 68, 105, 84, 114, 108, 92, 142];
     widths.forEach((w, idx) => term.setColumnWidth(idx + 1, w));
+    term.getRange('A2:N2').setWrap(true);
     term.getRange('F3:N3').setWrap(true);
-    term.getRange('G14:N19').setWrap(true).setVerticalAlignment('middle');
+    term.getRange('A6:N10').setWrap(true);
+    term.getRange('A14:N19').setWrap(true).setVerticalAlignment('middle');
     for (let pr = 14; pr <= 19; pr++) {
       try { term.setRowHeight(pr, 26); } catch (e) {}
     }
