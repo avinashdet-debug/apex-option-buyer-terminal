@@ -201,9 +201,59 @@ function startFreshDaySession_(targetYmd) {
   if (termSh) {
     termSh.getRange('B2').setValue('READY');
     termSh.getRange('L2').setValue('#0');
+    termSh.getRange('A3:E3').setValue('⏳ WAITING FOR 09:15 IST OPEN').setBackground('#1e293b').setFontColor('#fde047');
+    termSh.getRange('F3:N3').setWrap(true).setValue('Fresh session ready — feeder auto-wakes before 09:15 IST market open.');
+    termSh.getRange('A6:G10').setValues([
+      ['Spot LTP (Chg%)', '--', 'Futures LTP', '--', 'Basis (Fut-Spot)', '--', '--'],
+      ['India VIX (Chg%)', '--', 'Futures OI', '--', 'Fut Volume', '--', '--'],
+      ['ATM Strike', '--', 'ATM Straddle', '--', 'Implied Move', '--', '--'],
+      ['Synthetic Spot', '--', 'PCR (Total OI)', '--', 'PCR (ChgOI)', '--', '--'],
+      ['Market Breadth', '--', 'GIFT Nifty', '--', 'Lot Size / Mins', '--', '--'],
+    ]);
+    termSh.getRange('I6:N10').setValues([
+      ['CE Conviction', '50 / 100', 'PE Conviction', '50 / 100', 'Bias Edge', 'TIE'],
+      ['Dealer Net GEX', '--', 'Gamma Regime', '--', 'Gamma Flip', '--'],
+      ['Call Wall (OI)', '--', 'Put Wall (OI)', '--', 'Max Pain', '--'],
+      ['Call Wall (+ChgOI)', '--', 'Put Wall (+ChgOI)', '--', 'Wall Runway', '--'],
+      ['Paper Pos', 'FLAT', 'Paper Entry/Bid', '0 / 0', 'Paper MTM', 'Rs 0'],
+    ]);
+    const resetPillars = [
+      ['1. Short-Covering & Squeeze Fuel', '25%', 50, 50, 'NEUTRAL', 0, 'Waiting for live 09:15 IST snapshot'],
+      ['2. 30s Velocity & Spot/Fut Momentum', '20%', 50, 50, 'NEUTRAL', 0, '--'],
+      ['3. Orderbook Imbalance & Vol Burst', '15%', 50, 50, 'NEUTRAL', 0, '--'],
+      ['4. Dealer GEX & OI Wall Clearance', '15%', 50, 50, 'NEUTRAL', 0, '--'],
+      ['5. IV Skew & Gamma/Theta Efficiency', '15%', 50, 50, 'NEUTRAL', 0, '--'],
+      ['6. Market Breadth & Multi-Index Cue', '10%', 50, 50, 'NEUTRAL', 0, '--'],
+    ];
+    termSh.getRange('A14:G19').setValues(resetPillars);
+    const emptyPicks = [];
+    for (let i = 0; i < 6; i++) {
+      emptyPicks.push([i < 3 ? 'CE' : 'PE', '#' + ((i % 3) + 1), '--', 0, '--', 0, 0, 0, 0, 0, 0, 0, 0, '--']);
+    }
+    termSh.getRange('A23:N28').setValues(emptyPicks);
     termSh.getRange('A29:N29').setValue('💼 PAPER ENGINE: FLAT | Contract: -- | Entry: 0 | Bid: 0 | Live MTM: Rs 0');
-    termSh.getRange('A30:N30').setWrap(true).setValue('🔎 LIVE 30s DECODER | Waiting for 09:15 IST open...\n🧠 DEEP NSE INTEL | Fresh session ready (D-1 FII/DII EOD baseline synced)');
-    try { termSh.setRowHeight(30, 38); } catch (rhErr) {}
+    const r30 = termSh.getRange('A30:N30');
+    if (!termSh.getRange('A30').isPartOfMerge()) r30.merge();
+    r30.setWrap(true).setVerticalAlignment('middle').setValue('🔎 LIVE 30s DECODER | Fresh session ready — waiting for 09:15 IST open...\n🧠 DEEP NSE INTEL | D-1 EOD FII/DII baseline & live flows will load on first tick');
+    try { termSh.setRowHeight(30, 40); } catch (rhErr) {}
+  }
+  const chainSh = ss.getSheetByName(SHEET_NAMES.CHAIN);
+  if (chainSh) {
+    const lastR = chainSh.getLastRow();
+    if (lastR >= 3) {
+      chainSh.getRange(3, 1, lastR - 2, 37).clearContent().setBackground(null);
+    }
+  }
+  const radarSh = ss.getSheetByName(SHEET_NAMES.RADAR);
+  if (radarSh) {
+    const emptyTop = [];
+    for (let i = 0; i < 12; i++) emptyTop.push(['--', '--', 0, 0, 0, 0, 0, 0, 0, 0, 0, '--']);
+    radarSh.getRange(4, 1, 12, 12).setValues(emptyTop).setFontSize(9);
+    radarSh.getRange(19, 1, 8, 12).clearContent();
+    const zeroChart = [];
+    for (let i = 0; i < 21; i++) zeroChart.push([0, 0, 0, 0, 0, 0, 0]);
+    radarSh.getRange(31, 1, 21, 7).setValues(zeroChart);
+    renderRadarSectionD_(radarSh, buildDefaultSectionDRows_(), props, true);
   }
   [
     PROP_KEYS.PAPER_OPEN,
@@ -624,12 +674,27 @@ function buildRadarSheet_(sh) {
   }
   sh.getRange(31, 1, 21, 7).setValues(seedRows);
 
-  sh.setColumnWidths(1, 11, 110);
-  sh.setColumnWidth(1, 225);
-  sh.setColumnWidths(2, 4, 145);
-  sh.setColumnWidth(8, 112);
-  sh.setColumnWidth(11, 195);
-  sh.setColumnWidth(12, 265);
+  sh.setColumnWidth(1, 165);
+  sh.setColumnWidth(2, 82);
+  sh.setColumnWidth(3, 88);
+  sh.setColumnWidth(4, 86);
+  sh.setColumnWidth(5, 88);
+  sh.setColumnWidth(6, 86);
+  sh.setColumnWidth(7, 86);
+  sh.setColumnWidth(8, 98);
+  sh.setColumnWidth(9, 88);
+  sh.setColumnWidth(10, 90);
+  sh.setColumnWidth(11, 145);
+  sh.setColumnWidth(12, 240);
+  sh.getRange(3, 1, 1, 12).setWrap(true);
+  sh.getRange(18, 1, 1, 12).setWrap(true);
+  try {
+    sh.setRowHeight(3, 26);
+    sh.setRowHeight(18, 28);
+  } catch (e) {}
+  try {
+    renderRadarSectionD_(sh, buildDefaultSectionDRows_(), PropertiesService.getScriptProperties(), true);
+  } catch (sdErr) {}
   sh.setFrozenRows(1);
 }
 
@@ -799,7 +864,10 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
 
   for (let r = 14; r <= 19; r++) {
     sh.getRange(r, 7, 1, 8).merge();
+    try { sh.setRowHeight(r, 26); } catch (rhErr) {}
   }
+  sh.getRange('F3:N3').setWrap(true);
+  sh.getRange('G14:N19').setWrap(true).setVerticalAlignment('middle');
   const pillarNames = [
     ['1. Short-Covering & Squeeze Fuel', '25%', 50, 50, 'NEUTRAL', 0, '--'],
     ['2. 30s Velocity & Spot/Fut Momentum', '20%', 50, 50, 'NEUTRAL', 0, '--'],
@@ -840,10 +908,20 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
     .setFontColor('#cbd5e1')
     .setFontWeight('bold')
     .setFontSize(9);
+  sh.getRange('A30:N30')
+    .merge()
+    .setValue('🔎 LIVE 30s DECODER | Waiting for 09:15 IST live snapshot...\n🧠 DEEP NSE INTEL | Institutional baseline, ORB, IV-VWAP & live flows appear here')
+    .setBackground('#0f172a')
+    .setFontColor('#38bdf8')
+    .setFontWeight('bold')
+    .setFontSize(9)
+    .setWrap(true)
+    .setVerticalAlignment('middle');
+  try { sh.setRowHeight(30, 40); } catch (r30H) {}
   sh.getRange('A21:N29').setBorder(true, true, true, true, true, true, '#cbd5e1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Column widths (col H widened to 76 so Row 22 'Delta' never clips!)
-  const widths = [235, 115, 115, 110, 125, 150, 145, 76, 145, 115, 125, 145, 130, 165];
+  // Screen-fitted widths so A..N stay legible without excessive horizontal scrolling
+  const widths = [195, 88, 92, 85, 98, 108, 108, 72, 108, 86, 98, 112, 95, 145];
   widths.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
 
   rebuildTerminalCharts_(sh, radarSh, tapeSh);
@@ -911,19 +989,24 @@ function upgradeTerminalVisuals() {
   const paper = ss.getSheetByName(SHEET_NAMES.PAPER);
 
   if (term) {
-    const widths = [235, 115, 115, 110, 125, 150, 145, 76, 145, 115, 125, 145, 130, 165];
+    const widths = [195, 88, 92, 85, 98, 108, 108, 72, 108, 86, 98, 112, 95, 145];
     widths.forEach((w, idx) => term.setColumnWidth(idx + 1, w));
+    term.getRange('F3:N3').setWrap(true);
+    term.getRange('G14:N19').setWrap(true).setVerticalAlignment('middle');
+    for (let pr = 14; pr <= 19; pr++) {
+      try { term.setRowHeight(pr, 26); } catch (e) {}
+    }
+    const r30 = term.getRange('A30:N30');
+    if (!term.getRange('A30').isPartOfMerge()) r30.merge();
+    r30.setWrap(true).setVerticalAlignment('middle');
+    try { term.setRowHeight(30, 40); } catch (e) {}
   }
   if (chain) {
     chain.setColumnWidth(5, 125);
     chain.setColumnWidth(33, 125);
   }
   if (radar) {
-    radar.setColumnWidth(1, 225);
-    radar.setColumnWidths(2, 4, 145);
-    radar.setColumnWidth(8, 112);
-    radar.setColumnWidth(11, 195);
-    radar.setColumnWidth(12, 265);
+    renderRadarSectionD_(radar, null, PropertiesService.getScriptProperties(), true);
   }
   if (paper) {
     paper.setColumnWidth(5, 235);
@@ -3037,8 +3120,8 @@ function renderTerminalSheet_(ctx) {
     if (!sh.getRange('A30').isPartOfMerge()) {
       r30.merge();
     }
-    r30.setWrap(true);
-    try { sh.setRowHeight(30, 38); } catch (rhErr) {}
+    r30.setWrap(true).setVerticalAlignment('middle');
+    try { sh.setRowHeight(30, 40); } catch (rhErr) {}
     const decLine = ctx.liveDecoder
       ? '🔎 LIVE DECODER (' + ctx.liveDecoder.window + '): ' + ctx.liveDecoder.summary
       : '🔎 LIVE DECODER: Warming up 30s/5m strike deltas...';
@@ -3252,107 +3335,149 @@ function renderRadarSheet_(ctx) {
   }
   sh.getRange(31, 1, 21, 7).setValues(chartRows);
 
-  // 4. Smart Money (FII / DII / Pro / Client), Top Heavyweights & OI Spurts below row 52 (never touches charts A30:G51)
+  // 4. Smart Money (D-1 EOD), Live Inst Flow & 30s Adjustment Decoder (5-card span grid A:B | C:D | E:F | G:H | I:L)
   try {
-    const hdr53 = sh.getRange('A53:L53');
-    if (!sh.getRange('A53').isPartOfMerge()) hdr53.merge();
-    hdr53
-      .setValue('D. SMART MONEY (D-1 EOD), LIVE INST FLOW & 30s ADJUSTMENT DECODER')
-      .setBackground('#1e1b4b')
-      .setFontColor('#ffffff')
-      .setFontWeight('bold')
-      .setFontSize(9);
-
     const smRows = [
-      ['Source', 'Metric 1', 'Metric 2', 'Metric 3', 'Metric 4', 'Notes / Interpretation', '', '', '', '', '', ''],
+      ['Source / Feed', '', 'Primary Signal', '', 'Positions / Flow', '', 'Counter / Eff%', '', 'Live Catalysts & Interpretation', '', '', ''],
     ];
     const sm = ctx.smartMoney;
-    if (sm && sm.partDate) {
-      smRows.push([
-        'FII/DII EOD (' + sm.partDate + ')',
-        'FII IdxFut: ' + fmtLakh_(sm.fiiFutIdxNet),
-        'FII CE/PE: ' + fmtLakh_(sm.fiiCallNet) + ' / ' + fmtLakh_(sm.fiiPutNet),
-        'Pro IdxFut: ' + fmtLakh_(sm.proFutIdxNet),
-        'Client IdxFut: ' + fmtLakh_(sm.clientFutIdxNet),
-        'EOD Baseline (D-1): ' + sm.smartBias + ' | Cash FII/DII (' + (sm.cashDate || '--') + '): ' + fmtSigned_(sm.fiiCashNet, 0) + ' / ' + fmtSigned_(sm.diiCashNet, 0) + ' Cr',
-        '', '', '', '', '', '',
-      ]);
-    }
-    if (ctx.indicesInfo.breadth.topDrivers && ctx.indicesInfo.breadth.topDrivers.length) {
-      const dr = ctx.indicesInfo.breadth.topDrivers;
-      smRows.push([
-        'Constituent Weights (' + (ctx.indicesInfo.breadth.indexName || 'NIFTY 50') + ' LIVE)',
-        'A/D: ' + ctx.indicesInfo.breadth.advances + '/' + ctx.indicesInfo.breadth.declines,
-        'FFMC Green: ' + Math.round(ctx.indicesInfo.breadth.ffmcUpPct || 50) + '%',
-        'Wt Chg%: ' + fmtSigned_(ctx.indicesInfo.breadth.ffmcWeightedChgPct || 0, 2) + '%',
-        dr[0] ? dr[0].sym + ' ' + fmtSigned_(dr[0].pChg, 1) + '% (' + dr[0].wtPct + '%wt)' : '--',
-        dr.slice(1, 5).map((d) => d.sym + ' ' + fmtSigned_(d.pChg, 1) + '% (' + d.wtPct + '%wt)').join(' | '),
-        '', '', '', '', '', '',
-      ]);
-    }
+    smRows.push(
+      sm && sm.partDate
+        ? [
+            'FII/DII EOD (' + sm.partDate + ')', '',
+            'FII Fut: ' + fmtLakh_(sm.fiiFutIdxNet) + ' (' + sm.smartBias + ')', '',
+            'CE/PE: ' + fmtLakh_(sm.fiiCallNet) + ' / ' + fmtLakh_(sm.fiiPutNet), '',
+            'Pro: ' + fmtLakh_(sm.proFutIdxNet) + ' | Cli: ' + fmtLakh_(sm.clientFutIdxNet), '',
+            'D-1 EOD Baseline | Cash (' + (sm.cashDate || '--') + '): FII ' + fmtSigned_(sm.fiiCashNet, 0) + ' / DII ' + fmtSigned_(sm.diiCashNet, 0) + ' Cr', '', '', '',
+          ]
+        : [
+            'FII/DII EOD Baseline', '', 'Waiting for EOD CSV', '', 'CE/PE: --', '', 'Pro / Cli: --', '', 'Official NSE FII/DII EOD baseline syncs on live snapshot.', '', '', '',
+          ]
+    );
+    const dr = (ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.topDrivers) || [];
+    smRows.push([
+      'Constituents (' + ((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.indexName) || 'NIFTY 50') + ')', '',
+      'A/D: ' + ((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.advances) || 0) + '/' + ((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.declines) || 0) + ' (' + Math.round((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.ffmcUpPct) || 50) + '%↑)', '',
+      'FFMC WtChg: ' + fmtSigned_((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.ffmcWeightedChgPct) || 0, 2) + '%', '',
+      dr[0] ? dr[0].sym + ' ' + fmtSigned_(dr[0].pChg, 1) + '% (' + dr[0].wtPct + '%)' : 'Top Driver: --', '',
+      dr.length > 1 ? 'Drivers: ' + dr.slice(1, 5).map((d) => d.sym + ' ' + fmtSigned_(d.pChg, 1) + '% (' + d.wtPct + '%)').join(' | ') : 'Waiting for constituent FFMC breadth...', '', '', '',
+    ]);
     if (ctx.oiSpurts) {
       const q = ctx.oiSpurts.quadCounts || {};
       smRows.push([
-        'NSE OI Spurts (LIVE ' + (ctx.oiSpurts.ts || '--') + ')',
-        'RR(LongBld): ' + (q.RR || 0),
-        'SR(ShortCov): ' + (q.SR || 0),
-        'RS(ShortBld): ' + (q.RS || 0),
-        'SS(LongUnw): ' + (q.SS || 0),
-        ctx.symbol + ' Highlights: ' + ((ctx.oiSpurts.highlights || []).join(', ') || 'None in top-100') + (sm && sm.banList && sm.banList.length ? ' | F&O Ban: ' + sm.banList.join(',') : ''),
-        '', '', '', '', '', '',
+        'NSE OI Spurts (LIVE ' + (ctx.oiSpurts.ts || '--') + ')', '',
+        'RR(Long): ' + (q.RR || 0) + ' | SR(Cov): ' + (q.SR || 0), '',
+        'RS(Short): ' + (q.RS || 0) + ' | SS(Unw): ' + (q.SS || 0), '',
+        'CE/PE Flow: ' + (ctx.oiSpurts.ceFlowCount || 0) + ' / ' + (ctx.oiSpurts.peFlowCount || 0), '',
+        ctx.symbol + ' Highlights: ' + ((ctx.oiSpurts.highlights || []).join(', ') || 'None in top-100') + (sm && sm.banList && sm.banList.length ? ' | F&O Ban: ' + sm.banList.join(', ') : ''), '', '', '',
       ]);
-    }
-    if (ctx.liveInstFlow || (sm && sm.volAsOf)) {
-      const li = ctx.liveInstFlow || {};
+    } else {
       smRows.push([
-        'Live Inst Flow (' + (li.asOnDate || (sm && sm.volAsOf) || '--') + ')',
-        'InstBlk: ' + fmtSigned_(li.blockNetCr || 0, 1) + 'Cr',
-        'BlkGross: ' + (li.blockGrossCr || 0) + 'Cr',
-        'FII StkFut(EOD): ' + fmtLakh_(sm ? sm.fiiFutStkNet : 0),
-        'F&O AvgTrd: Rs ' + (li.foAvgTrade || 0),
-        (li.topBlock ? 'Top Block: ' + li.topBlock + ' | ' : '') +
-        (li.callsValCr || li.putsValCr ? 'ActOpt CE/PE: ' + (li.callsValCr || 0) + '/' + (li.putsValCr || 0) + 'Cr | ' : '') +
-        ((li.topUnderlyings || []).length ? 'Top F&O: ' + li.topUnderlyings.join(', ') : ''),
-        '', '', '', '', '', '',
+        'NSE OI Spurts (LIVE)', '', 'RR/SR: --', '', 'RS/SS: --', '', 'Flow: --', '', 'Exchange option OI spurts will populate during live market.', '', '', '',
       ]);
     }
-    if (ctx.liveDecoder) {
-      const ld = ctx.liveDecoder;
-      smRows.push([
-        '🔎 30s Adj Decoder (' + ld.window + ' LIVE)',
-        'Regime: ' + ld.regime,
-        'CE: ' + ld.ceTag,
-        'PE: ' + ld.peTag,
-        'OI Eff: ' + ld.oiEfficiencyPct + '% (' + ld.flowQuality + ')',
-        ld.summary + ' | Orderbook: ' + ld.sweep,
-        '', '', '', '', '', '',
-      ]);
-    }
-    while (smRows.length < 6) {
-      smRows.push(['--', '--', '--', '--', '--', '--', '', '', '', '', '', '']);
-    }
-    sh.getRange(54, 1, smRows.length, 12).setValues(smRows).setFontSize(9);
-    sh.getRange(54, 1, 1, 12).setBackground('#1e293b').setFontColor('#e2e8f0').setFontWeight('bold');
-    const props = ctx.props || PropertiesService.getScriptProperties();
-    const needsRadarLayout = props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v22';
-    for (let mr = 54; mr <= 59; mr++) {
-      if (!sh.getRange(mr, 6).isPartOfMerge()) {
-        sh.getRange(mr, 6, 1, 7).merge();
-      }
-    }
-    sh.getRange(55, 1, 5, 12).setHorizontalAlignment('left').setVerticalAlignment('middle');
-    sh.getRange(55, 6, 5, 7).setWrap(true);
-    if (needsRadarLayout) {
-      sh.setColumnWidth(1, 225);
-      sh.setColumnWidths(2, 4, 145);
-      sh.setColumnWidth(11, 195);
-      sh.setColumnWidth(12, 265);
-      for (let hr = 55; hr <= 59; hr++) {
-        sh.setRowHeight(hr, 24);
-      }
-      props.setProperty(PROP_KEYS.LAYOUT_VER, 'v22');
-    }
+    const li = ctx.liveInstFlow || {};
+    smRows.push([
+      'Live Inst Flow (' + (li.asOnDate || (sm && sm.volAsOf) || '--') + ')', '',
+      'InstBlk Net: ' + fmtSigned_(li.blockNetCr || 0, 1) + ' Cr', '',
+      'BlkGross: ' + (li.blockGrossCr || 0) + 'Cr | Stk: ' + fmtLakh_(sm ? sm.fiiFutStkNet : 0), '',
+      'ActOpt CE/PE: ' + (li.callsValCr || 0) + '/' + (li.putsValCr || 0) + 'Cr', '',
+      ((li.topBlock ? 'Top Block: ' + li.topBlock + ' | ' : '') +
+        (li.foAvgTrade ? 'F&O AvgTrd: Rs ' + li.foAvgTrade + ' | ' : '') +
+        ((li.topUnderlyings || []).length ? 'Top F&O: ' + li.topUnderlyings.join(', ') : 'Active F&O option turnover & institutional block flow.')), '', '', '',
+    ]);
+    const ld = ctx.liveDecoder || { window: '5m', regime: 'WARMING UP', ceTag: 'FLAT', peTag: 'FLAT', oiEfficiencyPct: 0, flowQuality: 'WARMING UP', sweep: 'BALANCED', summary: 'Waiting for 30s/5m strike deltas...' };
+    smRows.push([
+      '🔎 30s Adj Decoder (' + ld.window + ' LIVE)', '',
+      'Regime: ' + ld.regime, '',
+      'CE: ' + ld.ceTag + ' | PE: ' + ld.peTag, '',
+      'OI Eff: ' + ld.oiEfficiencyPct + '% (' + ld.flowQuality + ')', '',
+      ld.summary + ' | Orderbook: ' + ld.sweep, '', '', '',
+    ]);
+    renderRadarSectionD_(sh, smRows, ctx.props || PropertiesService.getScriptProperties(), false);
   } catch (smErr) {}
+}
+
+function buildDefaultSectionDRows_() {
+  return [
+    ['Source / Feed', '', 'Primary Signal', '', 'Positions / Flow', '', 'Counter / Eff%', '', 'Live Catalysts & Interpretation', '', '', ''],
+    ['FII/DII EOD Baseline', '', 'Waiting for EOD sync', '', 'CE / PE: --', '', 'Pro / Cli: --', '', 'D-1 EOD FII/DII baseline loads with next NSE snapshot.', '', '', ''],
+    ['Constituents (LIVE)', '', 'A/D: --', '', 'FFMC WtChg: --', '', 'Top Driver: --', '', 'Live index heavyweight moves appear at 09:15 IST.', '', '', ''],
+    ['NSE OI Spurts (LIVE)', '', 'RR/SR: --', '', 'RS/SS: --', '', 'CE/PE Flow: --', '', 'Live exchange strike buildup quadrants appear at 09:15 IST.', '', '', ''],
+    ['Live Inst Flow', '', 'InstBlk Net: --', '', 'BlkGross / Stk: --', '', 'ActOpt CE/PE: --', '', 'Institutional block flow & active CE/PE value load automatically.', '', '', ''],
+    ['🔎 30s Adj Decoder (LIVE)', '', 'Regime: WARMING UP', '', 'CE: FLAT | PE: FLAT', '', 'OI Eff: 0% (WARMUP)', '', 'Live 30s/5m strike roll, OI efficiency & ask-sweep decode on live ticks.', '', '', ''],
+  ];
+}
+
+function renderRadarSectionD_(sh, smRows, props, forceLayout) {
+  const needsRadarLayout = Boolean(forceLayout) || (props && props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v23');
+  if (needsRadarLayout) {
+    const widths = [165, 82, 88, 86, 88, 86, 86, 98, 88, 90, 145, 240];
+    widths.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
+    sh.getRange(3, 1, 1, 12).setWrap(true);
+    sh.getRange(18, 1, 1, 12).setWrap(true);
+    try {
+      sh.setRowHeight(3, 26);
+      sh.setRowHeight(18, 28);
+    } catch (e) {}
+    sh.getRange('A53:L60').breakApart();
+  }
+
+  const hdr53 = sh.getRange('A53:L53');
+  if (!sh.getRange('A53').isPartOfMerge()) hdr53.merge();
+  hdr53
+    .setValue('D. SMART MONEY (D-1 EOD), LIVE INST FLOW & 30s ADJUSTMENT DECODER')
+    .setBackground('#1e1b4b')
+    .setFontColor('#ffffff')
+    .setFontWeight('bold')
+    .setFontSize(10)
+    .setVerticalAlignment('middle');
+  try { sh.setRowHeight(53, 26); } catch (e) {}
+
+  if (smRows && smRows.length === 6) {
+    sh.getRange(54, 1, 6, 12).setValues(smRows).setFontSize(9);
+  } else if (needsRadarLayout && !sh.getRange('A54').getValue()) {
+    sh.getRange(54, 1, 6, 12).setValues(buildDefaultSectionDRows_()).setFontSize(9);
+  }
+
+  const cardSpans = [[1, 2], [3, 2], [5, 2], [7, 2], [9, 4]];
+  for (let mr = 54; mr <= 59; mr++) {
+    cardSpans.forEach(([colStart, colSpan]) => {
+      if (!sh.getRange(mr, colStart).isPartOfMerge()) {
+        sh.getRange(mr, colStart, 1, colSpan).merge();
+      }
+    });
+  }
+
+  sh.getRange(54, 1, 1, 12)
+    .setBackground('#1e293b')
+    .setFontColor('#e2e8f0')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('left')
+    .setVerticalAlignment('middle')
+    .setWrap(true);
+  sh.getRange(55, 1, 5, 12)
+    .setWrap(true)
+    .setHorizontalAlignment('left')
+    .setVerticalAlignment('middle');
+  sh.getRange(55, 1, 4, 2).setBackground('#f1f5f9').setFontWeight('bold').setFontColor('#0f172a');
+  sh.getRange(55, 3, 1, 10).setBackground('#ffffff');
+  sh.getRange(56, 3, 1, 10).setBackground('#f8fafc');
+  sh.getRange(57, 3, 1, 10).setBackground('#ffffff');
+  sh.getRange(58, 3, 1, 10).setBackground('#f8fafc');
+  sh.getRange(59, 1, 1, 12).setBackground('#ecfdf5').setFontColor('#065f46');
+  sh.getRange(59, 1, 1, 4).setFontWeight('bold');
+  sh.getRange('A53:L59').setBorder(true, true, true, true, true, true, '#cbd5e1', SpreadsheetApp.BorderStyle.SOLID);
+
+  if (needsRadarLayout) {
+    try {
+      sh.setRowHeight(54, 26);
+      for (let hr = 55; hr <= 59; hr++) {
+        sh.setRowHeight(hr, (hr === 56 || hr === 57 || hr === 59) ? 38 : 34);
+      }
+    } catch (rhErr) {}
+    if (props) props.setProperty(PROP_KEYS.LAYOUT_VER, 'v23');
+  }
 }
 
 function appendTapeRow_(ctx) {
