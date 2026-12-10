@@ -473,6 +473,115 @@ def _extract_gift_nifty(raw_gift: dict | None) -> dict | None:
     }
 
 
+def _extract_live_inst_flow(
+    raw_ld: dict | None,
+    raw_mau: dict | None,
+    raw_calls: dict | None,
+    raw_puts: dict | None,
+    raw_turn: dict | None,
+    symbol: str,
+) -> dict | None:
+    """Summarize live intraday institutional footprints: Block/Bulk deals, active F&O turnover, calls vs puts value & ticket size."""
+    block_buy_cr, block_sell_cr = 0.0, 0.0
+    block_cnt, bulk_cnt = 0, 0
+    top_block = ""
+    top_block_val = 0.0
+    for item in (raw_ld or {}).get("BLOCK_DEALS_DATA") or []:
+        if not isinstance(item, dict):
+            continue
+        qty = _num(item.get("qty"), 0.0)
+        watp = _num(item.get("watp"), 0.0)
+        val_cr = (qty * watp) / 1e7
+        if val_cr <= 0:
+            continue
+        block_cnt += 1
+        bs = str(item.get("buySell") or "").upper()
+        if "BUY" in bs:
+            block_buy_cr += val_cr
+        elif "SELL" in bs:
+            block_sell_cr += val_cr
+        if val_cr > top_block_val:
+            top_block_val = val_cr
+            top_block = f"{str(item.get('symbol') or '').upper()} {bs or 'DEAL'} {val_cr:.1f}Cr"
+
+    for item in (raw_ld or {}).get("BULK_DEALS_DATA") or []:
+        if isinstance(item, dict) and _num(item.get("qty"), 0.0) > 0:
+            bulk_cnt += 1
+
+    sym_up = symbol.strip().upper()
+    sym_fut_cr, sym_opt_cr = 0.0, 0.0
+    top_underlyings: list[str] = []
+    for u in (raw_mau or {}).get("data") or []:
+        if not isinstance(u, dict):
+            continue
+        usym = str(u.get("symbol") or "").upper()
+        f_cr = _num(u.get("futTurnover"), 0.0) / 1e7
+        o_cr = _num(u.get("optTurnover"), 0.0) / 1e7
+        t_cr = _num(u.get("totTurnover"), 0.0) / 1e7
+        if usym == sym_up:
+            sym_fut_cr, sym_opt_cr = round(f_cr, 1), round(o_cr, 1)
+        if usym and len(top_underlyings) < 4:
+            top_underlyings.append(f"{usym}:{round(t_cr)}Cr")
+
+    def _sum_opt_contracts(raw_snap: dict | None) -> tuple[float, str]:
+        tot_cr = 0.0
+        top_str = ""
+        top_v = 0.0
+        rows = (raw_snap or {}).get("data") or []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            rsym = str(r.get("underlying") or r.get("symbol") or "").upper()
+            if sym_up and rsym != sym_up:
+                continue
+            v_cr = _num(r.get("totalTurnover") or r.get("value") or r.get("turnover"), 0.0) / 1e7
+            if v_cr <= 0:
+                # Some snapshots report premiumTurnover/totalTurnover in Lakhs
+                v_cr = _num(r.get("premiumTurnover"), 0.0) / 100.0
+            tot_cr += v_cr
+            if v_cr > top_v:
+                top_v = v_cr
+                k = _strike_key(r.get("strikePrice"))
+                if k:
+                    top_str = f"{k} ({v_cr:.0f}Cr)"
+        return round(tot_cr, 1), top_str
+
+    calls_cr, top_ce = _sum_opt_contracts(raw_calls)
+    puts_cr, top_pe = _sum_opt_contracts(raw_puts)
+
+    eq_avg_trade, fo_avg_trade = 0, 0
+    for seg in ((raw_turn or {}).get("data") or {}).get("data") or []:
+        if not isinstance(seg, dict):
+            continue
+        nm = str(seg.get("segment") or "").lower()
+        if nm == "equity":
+            eq_avg_trade = int(_num(seg.get("averageTrade"), 0))
+        elif "derivatives" in nm:
+            fo_avg_trade = int(_num(seg.get("averageTrade"), 0))
+
+    if not block_cnt and not top_underlyings and not calls_cr and not puts_cr and not eq_avg_trade:
+        return None
+    return {
+        "asOnDate": str((raw_ld or {}).get("as_on_date") or ""),
+        "blockCount": block_cnt,
+        "bulkCount": bulk_cnt,
+        "blockBuyCr": round(block_buy_cr, 1),
+        "blockSellCr": round(block_sell_cr, 1),
+        "blockNetCr": round(block_buy_cr - block_sell_cr, 1),
+        "topBlock": top_block,
+        "symFutCr": sym_fut_cr,
+        "symOptCr": sym_opt_cr,
+        "topUnderlyings": top_underlyings,
+        "callsValCr": calls_cr,
+        "putsValCr": puts_cr,
+        "callsPutValRatio": round(calls_cr / puts_cr, 2) if puts_cr > 0 else 1.0,
+        "topActiveCe": top_ce,
+        "topActivePe": top_pe,
+        "eqAvgTrade": eq_avg_trade,
+        "foAvgTrade": fo_avg_trade,
+    }
+
+
 def _parse_participant_oi_csv(csv_text: str) -> dict | None:
     lines = [ln for ln in csv_text.splitlines() if ln.strip()]
     if len(lines) < 3:
@@ -627,6 +736,7 @@ class NseCurlClient:
         self._smart_money_at = 0.0
         self._smart_money_ttl = 1200.0
         self._chart_cache: dict[str, tuple[float, dict]] = {}
+        self._inst_flow_cache: dict[str, tuple[float, dict]] = {}
         self._mktlots_cache: dict[str, dict[str, int]] = {}
         self._mktlots_at = 0.0
         self._mktlots_ttl = 21600.0
@@ -715,7 +825,7 @@ class NseCurlClient:
                 if SMART_MONEY_CACHE_FILE.exists():
                     try:
                         disk = json.loads(SMART_MONEY_CACHE_FILE.read_text(encoding="utf-8"))
-                        if disk.get("v") == 2 and (time.time() - _num(disk.get("fetchedAtEpoch"), 0.0)) < 1200:
+                        if disk.get("v") == 3 and (time.time() - _num(disk.get("fetchedAtEpoch"), 0.0)) < 1200:
                             self._smart_money_cache = disk
                             self._smart_money_at = time.time()
                             self._smart_money_ttl = 1200.0
@@ -726,12 +836,13 @@ class NseCurlClient:
                         pass
 
         out: dict = {
-            "v": 2,
+            "v": 3,
             "fetchedAtEpoch": time.time(),
             "fiiCashNet": 0.0,
             "diiCashNet": 0.0,
             "cashDate": "",
             "participant": None,
+            "participantVol": None,
             "banList": [],
             "inBan": False,
         }
@@ -739,22 +850,25 @@ class NseCurlClient:
         part_ok = False
         ban_ok = False
 
-        try:
-            fd = self.get_json("/api/fiidiiTradeReact", timeout=12.0, referer="https://www.nseindia.in/reports/fii-dii")
-            if isinstance(fd, list):
-                for item in fd:
-                    cat = str(item.get("category") or "").upper()
-                    net_v = _num(item.get("netValue"), 0.0)
-                    if "FII" in cat or "FPI" in cat:
-                        out["fiiCashNet"] = round(net_v, 2)
-                        out["cashDate"] = str(item.get("date") or out["cashDate"])
-                        cash_ok = True
-                    elif "DII" in cat:
-                        out["diiCashNet"] = round(net_v, 2)
-                        out["cashDate"] = str(item.get("date") or out["cashDate"])
-                        cash_ok = True
-        except Exception:
-            pass
+        for cash_ep in ("/api/fiidiiTradeReact", "/api/fiidiiTradeNse"):
+            if cash_ok:
+                break
+            try:
+                fd = self.get_json(cash_ep, timeout=12.0, referer="https://www.nseindia.in/reports/fii-dii")
+                if isinstance(fd, list):
+                    for item in fd:
+                        cat = str(item.get("category") or "").upper()
+                        net_v = _num(item.get("netValue"), 0.0)
+                        if "FII" in cat or "FPI" in cat:
+                            out["fiiCashNet"] = round(net_v, 2)
+                            out["cashDate"] = str(item.get("date") or out["cashDate"])
+                            cash_ok = True
+                        elif "DII" in cat:
+                            out["diiCashNet"] = round(net_v, 2)
+                            out["cashDate"] = str(item.get("date") or out["cashDate"])
+                            cash_ok = True
+            except Exception:
+                pass
 
         for back_days in range(0, 6):
             d_cand = today - timedelta(days=back_days)
@@ -767,6 +881,13 @@ class NseCurlClient:
                 if parsed_p:
                     out["participant"] = parsed_p
                     part_ok = True
+                    try:
+                        vol_txt = self._fetch_archive_text(f"/content/nsccl/fao_participant_vol_{ds}.csv", timeout=10.0)
+                        parsed_v = _parse_participant_oi_csv(vol_txt)
+                        if parsed_v:
+                            out["participantVol"] = parsed_v
+                    except Exception:
+                        pass
                     break
             except Exception:
                 continue
@@ -1047,6 +1168,39 @@ class NseCurlClient:
         except Exception as err:
             print(f"[WARN] smartMoney skipped: {err}")
 
+        live_inst_flow = None
+        try:
+            with self._cache_lock:
+                cached_inst = self._inst_flow_cache.get(sym)
+                if cached_inst and (time.time() - cached_inst[0]) < 60.0:
+                    live_inst_flow = dict(cached_inst[1])
+            if live_inst_flow is None:
+                raw_ld = raw_mau = raw_calls = raw_puts = raw_turn = None
+                try:
+                    raw_ld = self.get_json("/api/snapshot-capital-market-largedeal", timeout=6.0, referer="https://www.nseindia.in/market-data/large-deals")
+                except Exception:
+                    pass
+                try:
+                    raw_mau = self.get_json("/api/live-analysis-most-active-underlying", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-underlying")
+                except Exception:
+                    pass
+                try:
+                    raw_calls = self.get_json("/api/snapshot-derivatives-equity?index=calls-index", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-contracts")
+                    raw_puts = self.get_json("/api/snapshot-derivatives-equity?index=puts-index", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-contracts")
+                except Exception:
+                    pass
+                try:
+                    raw_turn = self.get_json("/api/NextApi/apiClient?functionName=getMarketTurnover", timeout=6.0, referer="https://www.nseindia.in/")
+                except Exception:
+                    pass
+                inst_parsed = _extract_live_inst_flow(raw_ld, raw_mau, raw_calls, raw_puts, raw_turn, sym)
+                if inst_parsed:
+                    with self._cache_lock:
+                        self._inst_flow_cache[sym] = (time.time(), inst_parsed)
+                    live_inst_flow = dict(inst_parsed)
+        except Exception as err:
+            print(f"[WARN] liveInstFlow skipped: {err}")
+
         option_chain = {
             "records": {
                 "timestamp": (raw_oc.get("records") or {}).get("timestamp"),
@@ -1142,6 +1296,7 @@ class NseCurlClient:
             "oiSpurts": oi_spurts,
             "giftNifty": gift_nifty,
             "smartMoney": smart_money,
+            "liveInstFlow": live_inst_flow,
         }
 
 
@@ -1434,13 +1589,14 @@ def main():
         gs = b.get("greekSummary") or {}
         sm = b.get("smartMoney") or {}
         sp = b.get("oiSpurts") or {}
+        li = b.get("liveInstFlow") or {}
         print(
             f"[SMOKE-TEST OK] Symbol={b['symbol']} Expiry={b['expiry']} Spot={oc['records']['underlyingValue']} "
             f"Rows={len(oc['filtered']['data'])} Scans={len(b['scanSummaries'])} Holidays={len(hols)} "
             f"| Greeks={len(b.get('greekLookup') or {})} (IV-VWAP={gs.get('ivVsVwap')}) "
             f"| Const={cs.get('advances')}/{cs.get('declines')} FFMC-Up={cs.get('ffmcUpPct')}% "
             f"| ChartER15={cm.get('er15m')} ORB={cm.get('orb15Low')}-{cm.get('orb15High')} "
-            f"| Spurts={len(sp.get('strikeTags') or {})} FII-Cash={sm.get('fiiCashNet')}"
+            f"| Spurts={len(sp.get('strikeTags') or {})} FII-Cash={sm.get('fiiCashNet')} BlkNet={li.get('blockNetCr')}Cr"
         )
         return
 

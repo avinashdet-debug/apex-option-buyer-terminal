@@ -291,9 +291,11 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
                 '&expiry=' + encodeURIComponent(expiry);
 
   window.__apexChartCache = window.__apexChartCache || {{}};
+  window.__apexInstCache = window.__apexInstCache || null;
   const isChartEligible = cfg.assetType.toLowerCase().startsWith('ind') && cfg.idxName !== 'NIFTY MIDCAP SELECT';
   const cachedChart = isChartEligible ? window.__apexChartCache[cfg.idxName] : null;
   const needChart = isChartEligible && (!cachedChart || (Date.now() - cachedChart.at) > 90000);
+  const needInst = !window.__apexInstCache || (Date.now() - window.__apexInstCache.at) > 60000;
 
   const tasks = [
     fetchJson(ocUrl),
@@ -307,9 +309,12 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     fetchJson('/api/live-analysis-oi-spurts-underlyings').catch(() => null),
     fetchJson('/api/NextApi/apiClient?functionName=getGiftNifty').catch(() => null),
     fetchJson('/api/fiidiiTradeReact').catch(() => null),
+    needInst ? fetchJson('/api/snapshot-capital-market-largedeal').catch(() => null) : Promise.resolve(null),
+    needInst ? fetchJson('/api/live-analysis-most-active-underlying').catch(() => null) : Promise.resolve(null),
+    needInst ? fetchJson('/api/NextApi/apiClient?functionName=getMarketTurnover').catch(() => null) : Promise.resolve(null),
   ];
 
-  const [rawOc, rawIndices, marketStatus, futures, rawGreeks, rawMw, rawChart, rawSpC, rawSpU, rawGift, rawFiiDii] = await Promise.all(tasks);
+  const [rawOc, rawIndices, marketStatus, futures, rawGreeks, rawMw, rawChart, rawSpC, rawSpU, rawGift, rawFiiDii, rawLd, rawMau, rawTurn] = await Promise.all(tasks);
 
   const spot = Number((rawOc && rawOc.records && rawOc.records.underlyingValue) || 0);
   const fRows = (rawOc && rawOc.filtered && rawOc.filtered.data) || (rawOc && rawOc.records && rawOc.records.data) || [];
@@ -512,6 +517,38 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     smartMoney = {{ fiiCashNet, diiCashNet, cashDate, banList: [], inBan: false }};
   }}
 
+  let liveInstFlow = window.__apexInstCache ? window.__apexInstCache.data : null;
+  if (needInst && (rawLd || rawMau || rawTurn)) {{
+    let blkBuy = 0, blkSell = 0, blkCnt = 0, topBlk = '', topBlkVal = 0;
+    ((rawLd && rawLd.BLOCK_DEALS_DATA) || []).forEach((it) => {{
+      const vCr = ((Number(it.qty) || 0) * (Number(it.watp) || 0)) / 1e7;
+      if (vCr <= 0) return;
+      blkCnt++;
+      const bs = String(it.buySell || '').toUpperCase();
+      if (bs.includes('BUY')) blkBuy += vCr; else if (bs.includes('SELL')) blkSell += vCr;
+      if (vCr > topBlkVal) {{ topBlkVal = vCr; topBlk = String(it.symbol || '').toUpperCase() + ' ' + (bs || 'DEAL') + ' ' + vCr.toFixed(1) + 'Cr'; }}
+    }});
+    const topUnderlyings = ((rawMau && rawMau.data) || []).slice(0, 4).map((u) => String(u.symbol || '').toUpperCase() + ':' + Math.round((Number(u.totTurnover) || 0) / 1e7) + 'Cr');
+    let eqAvg = 0, foAvg = 0;
+    (((rawTurn && rawTurn.data && rawTurn.data.data) || [])).forEach((seg) => {{
+      const nm = String(seg.segment || '').toLowerCase();
+      if (nm === 'equity') eqAvg = Math.round(Number(seg.averageTrade) || 0);
+      else if (nm.includes('derivatives')) foAvg = Math.round(Number(seg.averageTrade) || 0);
+    }});
+    liveInstFlow = {{
+      asOnDate: (rawLd && rawLd.as_on_date) || '',
+      blockCount: blkCnt,
+      blockBuyCr: Number(blkBuy.toFixed(1)),
+      blockSellCr: Number(blkSell.toFixed(1)),
+      blockNetCr: Number((blkBuy - blkSell).toFixed(1)),
+      topBlock: topBlk,
+      topUnderlyings,
+      eqAvgTrade: eqAvg,
+      foAvgTrade: foAvg,
+    }};
+    window.__apexInstCache = {{ at: Date.now(), data: liveInstFlow }};
+  }}
+
   const optionChain = {{
     records: {{
       timestamp: rawOc && rawOc.records && rawOc.records.timestamp,
@@ -623,6 +660,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     oiSpurts: oiSpurts,
     giftNifty: giftNifty,
     smartMoney: smartMoney,
+    liveInstFlow: liveInstFlow,
   }};
 }})()
 """

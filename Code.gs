@@ -40,6 +40,7 @@ const PROP_KEYS = {
   LAYOUT_VER: 'APEX_LAYOUT_VER',
   LAST_EXIT: 'APEX_PAPER_LAST_EXIT',
   LAST_CHOP_MS: 'APEX_LAST_CHOP_MS',
+  ACTIVE_SESSION_DAY: 'APEX_ACTIVE_SESSION_DAY',
 };
 
 const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
@@ -113,6 +114,7 @@ function onOpen() {
     .addItem('🔑 Show Feeder Bridge Config', 'showBridgeInfoDialog')
     .addItem('🎨 Refresh Charts & Column Layout (Keep Data)', 'upgradeTerminalVisuals')
     .addItem('🧹 Clear Old Paper Trades (Start Fresh)', 'resetPaperJournal')
+    .addItem('🌅 Start Fresh Day Session (Reset All Tabs)', 'resetFullDaySession')
     .addItem('♻️ Initialize / Rebuild All Sheets', 'initializeTerminal')
     .addToUi();
 }
@@ -175,6 +177,61 @@ function resetPaperJournal() {
   } catch (e) {}
   SpreadsheetApp.flush();
   return { ok: true, cleared: true };
+}
+
+function startFreshDaySession_(targetYmd) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getScriptProperties();
+  const tapeSh = ss.getSheetByName(SHEET_NAMES.TAPE);
+  if (tapeSh) {
+    const lastR = tapeSh.getLastRow();
+    if (lastR >= 3) {
+      tapeSh.getRange(3, 1, lastR - 2, 23).clearContent().setBackground(null);
+    }
+  }
+  const paperSh = ss.getSheetByName(SHEET_NAMES.PAPER);
+  if (paperSh) {
+    const lastR = paperSh.getLastRow();
+    if (lastR >= 4) {
+      paperSh.getRange(4, 1, lastR - 3, 14).clearContent().setBackground(null);
+    }
+    recomputePaperHeader_(paperSh, null);
+  }
+  const termSh = ss.getSheetByName(SHEET_NAMES.TERMINAL);
+  if (termSh) {
+    termSh.getRange('B2').setValue('READY');
+    termSh.getRange('L2').setValue('#0');
+    termSh.getRange('A29:N29').setValue('💼 PAPER ENGINE: FLAT | Contract: -- | Entry: 0 | Bid: 0 | Live MTM: Rs 0');
+    termSh.getRange('A30:N30').setValue('🧠 DEEP NSE INTEL | Fresh session ready — waiting for 09:15 IST live open...');
+  }
+  [
+    PROP_KEYS.PAPER_OPEN,
+    PROP_KEYS.LAST_EXIT,
+    PROP_KEYS.SIGNAL_STREAK,
+    PROP_KEYS.LAST_CHOP_MS,
+    PROP_KEYS.LAST_WALLS,
+    PROP_KEYS.FUT_BASE_OI,
+    PROP_KEYS.LAST_STATE,
+    'APEX_CLOUD_EOD_DAY',
+  ].forEach((k) => props.deleteProperty(k));
+  props.setProperty(PROP_KEYS.CYCLE, '0');
+  const syms = Object.keys(DEFAULT_LOT_SIZES);
+  try {
+    const cfg = readConfig_(ss);
+    if (cfg && cfg.symbol && syms.indexOf(cfg.symbol) < 0) syms.push(cfg.symbol);
+  } catch (e) {}
+  try {
+    const cache = CacheService.getScriptCache();
+    syms.forEach((s) => cache.remove(CACHE_KEY_HISTORY + '_' + s));
+  } catch (e) {}
+  const sessionYmd = targetYmd ? String(targetYmd) : Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+  props.setProperty(PROP_KEYS.ACTIVE_SESSION_DAY, sessionYmd);
+  SpreadsheetApp.flush();
+  return { ok: true, cleared: true, sessionDay: sessionYmd };
+}
+
+function resetFullDaySession() {
+  return startFreshDaySession_(Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd'));
 }
 
 function runManualRefresh() {
@@ -247,6 +304,7 @@ function initializeTerminal() {
   }
   props.setProperty(PROP_KEYS.CYCLE, '0');
   props.deleteProperty(PROP_KEYS.PAPER_OPEN);
+  props.setProperty(PROP_KEYS.ACTIVE_SESSION_DAY, Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd'));
 
   // Create/clear sheets in clean tab order
   const order = [
@@ -1151,6 +1209,9 @@ function runDirectGasRefresh(forceRun) {
   let earlyCfg = null;
   if (!isForced) {
     const sched = evaluateCloudScheduleIst_(new Date());
+    if (sched.ghWakeWindow && !sched.open && props.getProperty(PROP_KEYS.ACTIVE_SESSION_DAY) !== sched.ymd) {
+      startFreshDaySession_(sched.ymd);
+    }
     if (sched.ghWakeWindow && (!lastCdp || Date.now() - lastCdp >= 120000)) {
       const wake = maybeWakeGitHubStream_(props);
       if (wake && (wake.dispatched || wake.reason === 'already_active' || wake.reason === 'cooldown')) {
@@ -1403,6 +1464,10 @@ function processIncomingSnapshot_(payload, sourceLabel) {
 
   const cfg = readConfig_(ss);
   const props = PropertiesService.getScriptProperties();
+  const todayIst = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+  if (props.getProperty(PROP_KEYS.ACTIVE_SESSION_DAY) !== todayIst) {
+    startFreshDaySession_(todayIst);
+  }
   const oc = payload.optionChain || {};
   const records = oc.records || {};
   const filtered = oc.filtered || {};
@@ -1442,6 +1507,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   const chartMetrics = payload.chartMetrics || null;
   const oiSpurts = payload.oiSpurts || null;
   const smartMoney = extractSmartMoney_(payload.smartMoney);
+  const liveInstFlow = payload.liveInstFlow && typeof payload.liveInstFlow === 'object' ? payload.liveInstFlow : null;
 
   // Exact time to expiry in years & minutes
   const tte = computeTimeToExpiry_(expiry, nseTimestamp);
@@ -1668,6 +1734,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     chartMetrics: chartMetrics,
     oiSpurts: oiSpurts,
     smartMoney: smartMoney,
+    liveInstFlow: liveInstFlow,
   });
 
   // Top 3 CE & Top 3 PE Best Contracts for Option Buyers
@@ -1773,6 +1840,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     chartMetrics: chartMetrics,
     oiSpurts: oiSpurts,
     smartMoney: smartMoney,
+    liveInstFlow: liveInstFlow,
     conviction: conviction,
     picks: picks,
     enriched: enriched,
@@ -2170,8 +2238,10 @@ function computeConvictionEngine_(m) {
   const fiiPriorCe = smartBias === 'BULLISH' ? 4 : smartBias === 'BEARISH' ? -4 : 0;
   const fiiOptBias = m.smartMoney ? clamp_(((Number(m.smartMoney.fiiCallNet) || 0) - (Number(m.smartMoney.fiiPutNet) || 0)) / 50000 * 3, -3, 3) : 0;
   const instCashBias = m.smartMoney ? clamp_(((Number(m.smartMoney.fiiCashNet) || 0) + (Number(m.smartMoney.diiCashNet) || 0)) / 2500 * 2, -2, 2) : 0;
-  const p6Ce = clamp_(Math.round(50 + breadthRatio * 34 + ffmcChgBoost + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost > 5 ? 5 : 0) + fiiPriorCe + fiiOptBias + instCashBias), 0, 100);
-  const p6Pe = clamp_(Math.round(50 - breadthRatio * 34 - ffmcChgBoost + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost < -5 ? 5 : 0) - fiiPriorCe - fiiOptBias - instCashBias), 0, 100);
+  const fiiVolBias = m.smartMoney ? clamp_((Number(m.smartMoney.fiiFutIdxVolNet) || 0) / 5000 * 2, -2, 2) : 0;
+  const blockBias = m.liveInstFlow ? clamp_((Number(m.liveInstFlow.blockNetCr) || 0) / 200 * 2, -2, 2) : 0;
+  const p6Ce = clamp_(Math.round(50 + breadthRatio * 34 + ffmcChgBoost + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost > 5 ? 5 : 0) + fiiPriorCe + fiiOptBias + instCashBias + fiiVolBias + blockBias), 0, 100);
+  const p6Pe = clamp_(Math.round(50 - breadthRatio * 34 - ffmcChgBoost + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost < -5 ? 5 : 0) - fiiPriorCe - fiiOptBias - instCashBias - fiiVolBias - blockBias), 0, 100);
 
   const weights = [0.25, 0.20, 0.15, 0.15, 0.15, 0.10];
   const spurtNote = m.oiSpurts && m.oiSpurts.highlights && m.oiSpurts.highlights.length ? ' | Spurts: ' + m.oiSpurts.highlights.slice(0, 3).join(',') : '';
@@ -2844,11 +2914,19 @@ function renderTerminalSheet_(ctx) {
     }
     const parts = [];
     if (ctx.smartMoney && ctx.smartMoney.partDate) {
+      const fiiVolTag = ctx.smartMoney.fiiFutIdxVolNet ? ' (Vol ' + fmtLakh_(ctx.smartMoney.fiiFutIdxVolNet) + ')' : '';
+      const stkTag = ctx.smartMoney.fiiFutStkNet ? ' | StkFut: ' + fmtLakh_(ctx.smartMoney.fiiFutStkNet) : '';
       parts.push(
-        'FII IdxFut: ' + fmtLakh_(ctx.smartMoney.fiiFutIdxNet) +
+        'FII IdxFut: ' + fmtLakh_(ctx.smartMoney.fiiFutIdxNet) + fiiVolTag +
+        stkTag +
         ' (' + ctx.smartMoney.smartBias + ')' +
-        ' | Cash FII: ' + fmtSigned_(ctx.smartMoney.fiiCashNet, 0) + 'Cr'
+        ' | Cash FII/DII: ' + fmtSigned_(ctx.smartMoney.fiiCashNet, 0) + '/' + fmtSigned_(ctx.smartMoney.diiCashNet, 0) + 'Cr'
       );
+    }
+    if (ctx.liveInstFlow) {
+      const blkStr = ctx.liveInstFlow.blockCount ? 'BlkNet: ' + fmtSigned_(ctx.liveInstFlow.blockNetCr, 0) + 'Cr' + (ctx.liveInstFlow.topBlock ? ' (' + ctx.liveInstFlow.topBlock + ')' : '') : '';
+      const actStr = ctx.liveInstFlow.topActiveCe || ctx.liveInstFlow.topActivePe ? 'ActCE/PE: ' + (ctx.liveInstFlow.topActiveCe || '--') + ' / ' + (ctx.liveInstFlow.topActivePe || '--') : '';
+      if (blkStr || actStr) parts.push([blkStr, actStr].filter(Boolean).join(' | '));
     }
     if (ctx.greekSummary && ctx.greekSummary.atmCeIvVwap) {
       parts.push('IV vs VWAP: ' + fmtSigned_(ctx.greekSummary.ivVsVwap || 0, 2) + '% (Vanna ' + fmtSigned_(ctx.greekSummary.netVanna || 0, 4) + ')');
@@ -3092,29 +3170,43 @@ function renderRadarSheet_(ctx) {
         '', '', '', '', '', '',
       ]);
     }
-    while (smRows.length < 4) {
+    if (ctx.liveInstFlow || (sm && sm.volAsOf)) {
+      const li = ctx.liveInstFlow || {};
+      smRows.push([
+        'Live Inst Flow (' + (li.asOnDate || (sm && sm.volAsOf) || '--') + ')',
+        'Blk Net: ' + fmtSigned_(li.blockNetCr || 0, 1) + 'Cr',
+        'FII FutVol: ' + fmtLakh_(sm ? sm.fiiFutIdxVolNet : 0),
+        'FII StkFut: ' + fmtLakh_(sm ? sm.fiiFutStkNet : 0),
+        'F&O AvgTrd: Rs ' + (li.foAvgTrade || 0),
+        (li.topBlock ? 'Top Block: ' + li.topBlock + ' | ' : '') +
+        (li.callsValCr || li.putsValCr ? 'ActOpt CE/PE: ' + (li.callsValCr || 0) + '/' + (li.putsValCr || 0) + 'Cr | ' : '') +
+        ((li.topUnderlyings || []).length ? 'Top F&O: ' + li.topUnderlyings.join(', ') : ''),
+        '', '', '', '', '', '',
+      ]);
+    }
+    while (smRows.length < 5) {
       smRows.push(['--', '--', '--', '--', '--', '--', '', '', '', '', '', '']);
     }
     sh.getRange(54, 1, smRows.length, 12).setValues(smRows).setFontSize(9);
     sh.getRange(54, 1, 1, 12).setBackground('#1e293b').setFontColor('#e2e8f0').setFontWeight('bold');
     const props = ctx.props || PropertiesService.getScriptProperties();
-    const needsRadarLayout = props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v19';
-    for (let mr = 54; mr <= 57; mr++) {
+    const needsRadarLayout = props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v21';
+    for (let mr = 54; mr <= 58; mr++) {
       if (!sh.getRange(mr, 6).isPartOfMerge()) {
         sh.getRange(mr, 6, 1, 7).merge();
       }
     }
-    sh.getRange(55, 1, 3, 12).setHorizontalAlignment('left').setVerticalAlignment('middle');
-    sh.getRange(55, 6, 3, 7).setWrap(true);
+    sh.getRange(55, 1, 4, 12).setHorizontalAlignment('left').setVerticalAlignment('middle');
+    sh.getRange(55, 6, 4, 7).setWrap(true);
     if (needsRadarLayout) {
       sh.setColumnWidth(1, 225);
       sh.setColumnWidths(2, 4, 145);
       sh.setColumnWidth(11, 195);
       sh.setColumnWidth(12, 265);
-      for (let hr = 55; hr <= 57; hr++) {
+      for (let hr = 55; hr <= 58; hr++) {
         sh.setRowHeight(hr, 24);
       }
-      props.setProperty(PROP_KEYS.LAYOUT_VER, 'v19');
+      props.setProperty(PROP_KEYS.LAYOUT_VER, 'v21');
     }
   } catch (smErr) {}
 }
@@ -3304,9 +3396,10 @@ function extractMarketStatus_(mktPayload, giftPayload) {
 function extractSmartMoney_(sm) {
   if (!sm || typeof sm !== 'object') {
     return {
-      fiiCashNet: 0, diiCashNet: 0, cashDate: '', partDate: '',
-      fiiFutIdxNet: 0, fiiCallNet: 0, fiiPutNet: 0,
+      fiiCashNet: 0, diiCashNet: 0, cashDate: '', partDate: '', volAsOf: '',
+      fiiFutIdxNet: 0, fiiFutStkNet: 0, fiiCallNet: 0, fiiPutNet: 0,
       proFutIdxNet: 0, clientFutIdxNet: 0, diiFutIdxNet: 0,
+      fiiFutIdxVolNet: 0, diiFutIdxVolNet: 0, proFutIdxVolNet: 0, clientFutIdxVolNet: 0,
       smartBias: 'NEUTRAL', banList: [], inBan: false,
     };
   }
@@ -3316,17 +3409,25 @@ function extractSmartMoney_(sm) {
   const pro = p.Pro || {};
   const cli = p.Client || {};
   const dii = p.DII || {};
+  const pVol = sm.participantVol || {};
+  const pv = pVol.participants || {};
   return {
     fiiCashNet: Number(sm.fiiCashNet) || 0,
     diiCashNet: Number(sm.diiCashNet) || 0,
     cashDate: String(sm.cashDate || ''),
     partDate: String(part.asOf || ''),
+    volAsOf: String(pVol.asOf || ''),
     fiiFutIdxNet: Number(fii.futIdxNet) || 0,
+    fiiFutStkNet: Number(fii.futStkNet) || 0,
     fiiCallNet: Number(fii.callNet) || 0,
     fiiPutNet: Number(fii.putNet) || 0,
     proFutIdxNet: Number(pro.futIdxNet) || 0,
     clientFutIdxNet: Number(cli.futIdxNet) || 0,
     diiFutIdxNet: Number(dii.futIdxNet) || 0,
+    fiiFutIdxVolNet: Number((pv.FII || {}).futIdxNet) || 0,
+    diiFutIdxVolNet: Number((pv.DII || {}).futIdxNet) || 0,
+    proFutIdxVolNet: Number((pv.Pro || {}).futIdxNet) || 0,
+    clientFutIdxVolNet: Number((pv.Client || {}).futIdxNet) || 0,
     smartBias: String(part.smartBias || 'NEUTRAL'),
     banList: Array.isArray(sm.banList) ? sm.banList : [],
     inBan: Boolean(sm.inBan),
@@ -3556,6 +3657,9 @@ function buildUiStateSummary_(ctx) {
     ffmcUpPct: ctx.indicesInfo.breadth.ffmcUpPct,
     smartBias: ctx.smartMoney ? ctx.smartMoney.smartBias : 'NEUTRAL',
     fiiFutIdxNet: ctx.smartMoney ? ctx.smartMoney.fiiFutIdxNet : 0,
+    fiiFutStkNet: ctx.smartMoney ? ctx.smartMoney.fiiFutStkNet : 0,
+    fiiFutIdxVolNet: ctx.smartMoney ? ctx.smartMoney.fiiFutIdxVolNet : 0,
+    blockNetCr: ctx.liveInstFlow ? ctx.liveInstFlow.blockNetCr : 0,
     topCe: ctx.picks.ce[0] || null,
     topPe: ctx.picks.pe[0] || null,
     paper: ctx.paperSummary,
