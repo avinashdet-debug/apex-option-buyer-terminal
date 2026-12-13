@@ -49,7 +49,7 @@ const PROP_KEYS = {
 const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
 const MAX_TAPE_ROWS = 800;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
-const TERMINAL_COL_WIDTHS = [225, 90, 88, 82, 95, 102, 84, 96, 98, 84, 114, 108, 92, 172];
+const TERMINAL_COL_WIDTHS = [225, 122, 88, 82, 95, 102, 84, 152, 98, 84, 114, 108, 92, 172];
 const RADAR_COL_WIDTHS = [165, 82, 88, 86, 88, 86, 86, 98, 88, 90, 168, 240];
 
 const DEFAULT_LOT_SIZES = {
@@ -1117,7 +1117,7 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   try { sh.setRowHeight(30, 40); } catch (r30H) {}
   sh.getRange('A21:N29').setBorder(true, true, true, true, true, true, '#cbd5e1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Screen-fitted widths (total 1537px) so H2 tick, N9 runway & N23:N28 Signal never clip
+  // Screen-fitted widths (total 1618px) so B6, H2 tick, N9 runway & N23:N28 Signal never clip
   TERMINAL_COL_WIDTHS.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
   sh.getRange('A2:N2').setWrap(true);
   sh.getRange('A6:N10').setWrap(true);
