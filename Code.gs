@@ -20,6 +20,7 @@ const SHEET_NAMES = {
   RADAR: 'BUYER_RADAR',
   TAPE: 'FLOW_TAPE',
   PAPER: 'PAPER_TRADES',
+  LEARN: 'DAILY_LEARN',
   CONFIG: 'CONFIG',
 };
 
@@ -41,11 +42,15 @@ const PROP_KEYS = {
   LAST_EXIT: 'APEX_PAPER_LAST_EXIT',
   LAST_CHOP_MS: 'APEX_LAST_CHOP_MS',
   ACTIVE_SESSION_DAY: 'APEX_ACTIVE_SESSION_DAY',
+  DAY_OPEN_SPOT: 'APEX_DAY_OPEN_SPOT',
+  ADAPTIVE_PARAMS: 'APEX_ADAPTIVE_PARAMS',
 };
 
 const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
-const MAX_TAPE_ROWS = 750;
+const MAX_TAPE_ROWS = 800;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
+const TERMINAL_COL_WIDTHS = [225, 90, 88, 82, 95, 102, 84, 96, 98, 84, 114, 108, 92, 172];
+const RADAR_COL_WIDTHS = [165, 82, 88, 86, 88, 86, 86, 98, 88, 90, 168, 240];
 
 const DEFAULT_LOT_SIZES = {
   NIFTY: 65,
@@ -113,6 +118,7 @@ function onOpen() {
     .addSeparator()
     .addItem('🔑 Show Feeder Bridge Config', 'showBridgeInfoDialog')
     .addItem('🎨 Refresh Charts & Column Layout (Keep Data)', 'upgradeTerminalVisuals')
+    .addItem('🧠 Archive Session to DAILY_LEARN Now', 'archiveCurrentDayLearning')
     .addItem('🧹 Clear Old Paper Trades (Start Fresh)', 'resetPaperJournal')
     .addItem('🌅 Start Fresh Day Session (Reset All Tabs)', 'resetFullDaySession')
     .addItem('♻️ Initialize / Rebuild All Sheets', 'initializeTerminal')
@@ -179,9 +185,206 @@ function resetPaperJournal() {
   return { ok: true, cleared: true };
 }
 
+function ensureDailyLearnSheet_(ss) {
+  let sh = ss.getSheetByName(SHEET_NAMES.LEARN);
+  if (!sh) {
+    sh = ss.insertSheet(SHEET_NAMES.LEARN, ss.getSheets().length);
+    buildDailyLearnSheet_(sh);
+  }
+  return sh;
+}
+
+function buildDailyLearnSheet_(sh) {
+  sh.clear();
+  sh.setTabColor('#7c3aed');
+  sh.getRange('A1:N1')
+    .merge()
+    .setValue('🧠 DAILY SELF-LEARNING & POST-MORTEM STRATEGY ENGINE (AUTO-ARCHIVED BEFORE RESET)')
+    .setBackground('#0f172a')
+    .setFontColor('#f8fafc')
+    .setFontWeight('bold')
+    .setFontSize(11);
+  const headers = [
+    'Session Date', 'Symbol', 'Cycles', 'Spot Open', 'Spot High', 'Spot Low', 'Spot Close',
+    'Range (Pts)', 'Trades', 'Wins', 'Win Rate%', 'Net P&L (Rs)', 'Trade / Loss Attribution',
+    'Auto-Learning Insight & Next-Day Calibration',
+  ];
+  sh.getRange(2, 1, 1, headers.length)
+    .setValues([headers])
+    .setBackground('#1e293b')
+    .setFontColor('#e2e8f0')
+    .setFontWeight('bold')
+    .setFontSize(9)
+    .setWrap(true)
+    .setHorizontalAlignment('center');
+  sh.setFrozenRows(2);
+  [105, 82, 70, 88, 88, 88, 88, 88, 68, 68, 82, 95, 290, 340].forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
+}
+
+function getAdaptiveParams_(props) {
+  const defaults = { scoreBoost: 0, deltaCap: 0.68, note: 'Baseline calibrated', sessions: 0, trailingWrPct: 0 };
+  try {
+    const raw = props && props.getProperty(PROP_KEYS.ADAPTIVE_PARAMS);
+    if (!raw) return defaults;
+    const p = JSON.parse(raw);
+    return {
+      scoreBoost: clamp_(Math.round(Number(p.scoreBoost) || 0), 0, 4),
+      deltaCap: clamp_(Number(p.deltaCap) || 0.68, 0.62, 0.70),
+      note: String(p.note || defaults.note),
+      sessions: Number(p.sessions) || 0,
+      trailingWrPct: Number(p.trailingWrPct) || 0,
+    };
+  } catch (e) {
+    return defaults;
+  }
+}
+
+function archiveAndLearnDaySession_(ss, props) {
+  const tapeSh = ss.getSheetByName(SHEET_NAMES.TAPE);
+  const paperSh = ss.getSheetByName(SHEET_NAMES.PAPER);
+  const tapeLast = tapeSh ? tapeSh.getLastRow() : 0;
+  const paperLast = paperSh ? paperSh.getLastRow() : 0;
+  if (tapeLast < 4 && paperLast < 4) return { ok: false, skipped: 'No session data to archive' };
+
+  let sym = 'NIFTY';
+  let spotOpen = 0, spotHigh = 0, spotLow = Infinity, spotClose = 0, cycles = 0, chopCount = 0;
+  let sessionDate = (props && props.getProperty(PROP_KEYS.ACTIVE_SESSION_DAY)) || Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+
+  if (tapeLast >= 3) {
+    const tRows = tapeSh.getRange(3, 1, tapeLast - 2, 23).getValues();
+    tRows.forEach((r) => {
+      const sp = Number(r[4]) || 0;
+      if (sp <= 0) return;
+      cycles++;
+      if (!spotOpen) {
+        spotOpen = sp;
+        sym = String(r[3] || sym).toUpperCase();
+        const mDt = String(r[2] || '').match(/(\d{2})-([A-Za-z]{3})-(\d{4})/);
+        if (mDt) {
+          const monMap = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
+          const mm = monMap[mDt[2].toLowerCase()];
+          if (mm) sessionDate = mDt[3] + '-' + mm + '-' + mDt[1];
+        }
+      }
+      spotHigh = Math.max(spotHigh, sp);
+      spotLow = Math.min(spotLow, sp);
+      spotClose = sp;
+      if (String(r[22] || '').indexOf('CHOPPY') >= 0) chopCount++;
+    });
+  }
+  if (!spotOpen && paperLast < 4) return { ok: false, skipped: 'No valid ticks to archive' };
+  if (spotLow === Infinity) spotLow = spotOpen;
+
+  let trades = 0, wins = 0, netPnl = 0;
+  let counterTrendLosses = 0, lateDayLosses = 0, stallLosses = 0;
+  const tagParts = [];
+  if (paperLast >= 4) {
+    const pRows = paperSh.getRange(4, 1, paperLast - 3, 14).getValues();
+    pRows.forEach((r) => {
+      const st = String(r[11] || '');
+      if (st.indexOf('CLOSED') < 0) return;
+      trades++;
+      const tid = String(r[0] || '');
+      const side = String(r[3] || '');
+      const entryT = String(r[1] || '').replace(/^'/, '');
+      const rsn = String(r[12] || '');
+      const pnl = Math.round(Number(r[13]) || 0);
+      netPnl += pnl;
+      if (pnl > 0) {
+        wins++;
+        tagParts.push(tid + ':' + side + '(+' + pnl + ')');
+      } else {
+        tagParts.push(tid + ':' + side + '(' + pnl + ')');
+        if (rsn.indexOf('STALLED') >= 0) stallLosses++;
+        const hhmm = Number(entryT.slice(0, 5).replace(':', '')) || 0;
+        if (hhmm >= 1435) lateDayLosses++;
+        if (spotClose > spotOpen && side === 'PE') counterTrendLosses++;
+        else if (spotClose < spotOpen && side === 'CE') counterTrendLosses++;
+      }
+    });
+  }
+
+  const learnSh = ensureDailyLearnSheet_(ss);
+  const wrPct = trades > 0 ? Number(((wins / trades) * 100).toFixed(1)) : 0;
+  const chopPct = cycles > 0 ? Math.round((chopCount / cycles) * 100) : 0;
+  const insights = [];
+  if (counterTrendLosses > 0) insights.push('Blocked future counter-open dips (+Open PE/+BelowOpen CE)');
+  if (lateDayLosses > 0) insights.push('Late >=14:35 stall caught -> breakout-only late gate');
+  if (stallLosses >= 2) insights.push('Chop/stall filter tightened (+Score threshold)');
+  if (!insights.length) insights.push(trades ? 'Aligned with intraday trend regime (' + chopPct + '% chop filtered)' : 'No trade triggered (' + chopPct + '% chop)');
+
+  const rowVals = [
+    "'" + sessionDate,
+    sym,
+    cycles,
+    Number(spotOpen.toFixed(1)),
+    Number(spotHigh.toFixed(1)),
+    Number(spotLow.toFixed(1)),
+    Number(spotClose.toFixed(1)),
+    Number(Math.max(0, spotHigh - spotLow).toFixed(1)),
+    trades,
+    wins,
+    wrPct + '%',
+    Math.round(netPnl),
+    tagParts.join(' | ') || 'FLAT (No closed trades)',
+    insights.join('; '),
+  ];
+
+  let targetRow = Math.max(3, learnSh.getLastRow() + 1);
+  if (learnSh.getLastRow() >= 3) {
+    const existingDates = learnSh.getRange(3, 1, learnSh.getLastRow() - 2, 1).getDisplayValues();
+    for (let i = 0; i < existingDates.length; i++) {
+      if (String(existingDates[i][0]).replace(/^'/, '').trim() === sessionDate) {
+        targetRow = 3 + i;
+        break;
+      }
+    }
+  }
+  learnSh.getRange(targetRow, 1, 1, rowVals.length).setValues([rowVals]).setWrap(true).setFontSize(9).setVerticalAlignment('middle');
+  learnSh.getRange(targetRow, 12).setBackground(netPnl > 0 ? '#dcfce7' : netPnl < 0 ? '#fee2e2' : '#f8fafc').setFontWeight('bold');
+
+  // Recompute rolling 5-day bounded self-calibration parameters
+  if (props) {
+    const allRows = learnSh.getLastRow() >= 3 ? learnSh.getRange(3, 1, learnSh.getLastRow() - 2, 14).getValues() : [];
+    const recent = allRows.slice(-5);
+    let rTrades = 0, rWins = 0, rLossDays = 0, rNetPnl = 0;
+    recent.forEach((rr) => {
+      rTrades += Number(rr[8]) || 0;
+      rWins += Number(rr[9]) || 0;
+      const dPnl = Number(rr[11]) || 0;
+      rNetPnl += dPnl;
+      if (dPnl < 0) rLossDays++;
+    });
+    const trailWr = rTrades > 0 ? Math.round((rWins / rTrades) * 100) : 50;
+    // Only tighten selectivity during negative net expectancy / multi-day drawdown (never punish profitable trend days!)
+    const scoreBoost = (rNetPnl < 0 && rTrades >= 3 && trailWr < 45) ? 3 : (rLossDays >= 2 ? 2 : 0);
+    const deltaCap = (rNetPnl < 0 && trailWr < 45 && rTrades >= 3) ? 0.64 : 0.68;
+    props.setProperty(PROP_KEYS.ADAPTIVE_PARAMS, JSON.stringify({
+      scoreBoost: scoreBoost,
+      deltaCap: deltaCap,
+      sessions: allRows.length,
+      trailingWrPct: trailWr,
+      trailingNetPnl: Math.round(rNetPnl),
+      note: 'Trail ' + recent.length + 'd WR=' + trailWr + '% Net=Rs ' + Math.round(rNetPnl) + ' -> Boost+' + scoreBoost + ', dCap=' + deltaCap,
+    }));
+  }
+  return { ok: true, sessionDate: sessionDate, trades: trades, netPnl: Math.round(netPnl) };
+}
+
+function archiveCurrentDayLearning() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getScriptProperties();
+  const res = archiveAndLearnDaySession_(ss, props);
+  SpreadsheetApp.flush();
+  return res;
+}
+
 function startFreshDaySession_(targetYmd) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const props = PropertiesService.getScriptProperties();
+  try {
+    archiveAndLearnDaySession_(ss, props);
+  } catch (archErr) {}
   const tapeSh = ss.getSheetByName(SHEET_NAMES.TAPE);
   if (tapeSh) {
     const lastR = tapeSh.getLastRow();
@@ -263,6 +466,7 @@ function startFreshDaySession_(targetYmd) {
     PROP_KEYS.LAST_WALLS,
     PROP_KEYS.FUT_BASE_OI,
     PROP_KEYS.LAST_STATE,
+    PROP_KEYS.DAY_OPEN_SPOT,
     'APEX_CLOUD_EOD_DAY',
   ].forEach((k) => props.deleteProperty(k));
   props.setProperty(PROP_KEYS.CYCLE, '0');
@@ -364,6 +568,7 @@ function initializeTerminal() {
     SHEET_NAMES.RADAR,
     SHEET_NAMES.TAPE,
     SHEET_NAMES.PAPER,
+    SHEET_NAMES.LEARN,
     SHEET_NAMES.CONFIG,
   ];
 
@@ -389,6 +594,7 @@ function initializeTerminal() {
   });
 
   buildConfigSheet_(sheets[SHEET_NAMES.CONFIG], token, webAppUrl);
+  buildDailyLearnSheet_(sheets[SHEET_NAMES.LEARN]);
   buildTapeSheet_(sheets[SHEET_NAMES.TAPE]);
   buildPaperSheet_(sheets[SHEET_NAMES.PAPER]);
   buildRadarSheet_(sheets[SHEET_NAMES.RADAR]);
@@ -674,19 +880,10 @@ function buildRadarSheet_(sh) {
   }
   sh.getRange(31, 1, 21, 7).setValues(seedRows);
 
-  sh.setColumnWidth(1, 165);
-  sh.setColumnWidth(2, 82);
-  sh.setColumnWidth(3, 88);
-  sh.setColumnWidth(4, 86);
-  sh.setColumnWidth(5, 88);
-  sh.setColumnWidth(6, 86);
-  sh.setColumnWidth(7, 86);
-  sh.setColumnWidth(8, 98);
-  sh.setColumnWidth(9, 88);
-  sh.setColumnWidth(10, 90);
-  sh.setColumnWidth(11, 145);
-  sh.setColumnWidth(12, 240);
+  try { sh.setRowHeight(2, 28); } catch (e) {}
+  RADAR_COL_WIDTHS.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
   sh.getRange(3, 1, 1, 12).setWrap(true);
+  sh.getRange(4, 1, 23, 12).setWrap(true);
   sh.getRange(18, 1, 1, 12).setWrap(true);
   try {
     sh.setRowHeight(3, 26);
@@ -774,7 +971,7 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   ['B2', 'D2', 'F2', 'H2', 'J2', 'L2', 'N2'].forEach((c) => {
     sh.getRange(c).setBackground('#0f172a').setFontColor('#38bdf8').setFontWeight('bold');
   });
-  sh.setRowHeight(2, 24);
+  sh.setRowHeight(2, 28);
 
   // Row 3: Master Verdict Banner
   sh.getRange('A3:E3')
@@ -920,12 +1117,16 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   try { sh.setRowHeight(30, 40); } catch (r30H) {}
   sh.getRange('A21:N29').setBorder(true, true, true, true, true, true, '#cbd5e1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Screen-fitted widths (total 1491px) so Col A pillars (225px) & Col K headers (114px) never clip
-  const widths = [225, 84, 88, 82, 95, 102, 102, 68, 105, 84, 114, 108, 92, 142];
-  widths.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
+  // Screen-fitted widths (total 1537px) so H2 tick, N9 runway & N23:N28 Signal never clip
+  TERMINAL_COL_WIDTHS.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
   sh.getRange('A2:N2').setWrap(true);
   sh.getRange('A6:N10').setWrap(true);
   sh.getRange('A14:A19').setWrap(true);
+  sh.getRange('A23:N28').setWrap(true).setVerticalAlignment('middle');
+  sh.getRange('N23:N28').setHorizontalAlignment('left');
+  for (let pr = 23; pr <= 28; pr++) {
+    try { sh.setRowHeight(pr, 24); } catch (e) {}
+  }
 
   rebuildTerminalCharts_(sh, radarSh, tapeSh);
   sh.setFrozenRows(3);
@@ -992,20 +1193,27 @@ function upgradeTerminalVisuals() {
   const paper = ss.getSheetByName(SHEET_NAMES.PAPER);
 
   if (term) {
-    const widths = [225, 84, 88, 82, 95, 102, 102, 68, 105, 84, 114, 108, 92, 142];
-    widths.forEach((w, idx) => term.setColumnWidth(idx + 1, w));
+    TERMINAL_COL_WIDTHS.forEach((w, idx) => term.setColumnWidth(idx + 1, w));
+    try { term.setRowHeight(2, 28); } catch (e) {}
     term.getRange('A2:N2').setWrap(true);
     term.getRange('F3:N3').setWrap(true);
     term.getRange('A6:N10').setWrap(true);
     term.getRange('A14:N19').setWrap(true).setVerticalAlignment('middle');
+    term.getRange('A23:N28').setWrap(true).setVerticalAlignment('middle');
+    term.getRange('N23:N28').setHorizontalAlignment('left');
     for (let pr = 14; pr <= 19; pr++) {
       try { term.setRowHeight(pr, 26); } catch (e) {}
+    }
+    for (let pr = 23; pr <= 28; pr++) {
+      try { term.setRowHeight(pr, 24); } catch (e) {}
     }
     const r30 = term.getRange('A30:N30');
     if (!term.getRange('A30').isPartOfMerge()) r30.merge();
     r30.setWrap(true).setVerticalAlignment('middle');
     try { term.setRowHeight(30, 40); } catch (e) {}
   }
+  ensureDailyLearnSheet_(ss);
+  try { archiveAndLearnDaySession_(ss, PropertiesService.getScriptProperties()); } catch (alErr) {}
   if (chain) {
     chain.setColumnWidth(5, 125);
     chain.setColumnWidth(33, 125);
@@ -1743,9 +1951,28 @@ function processIncomingSnapshot_(payload, sourceLabel) {
       : atmStraddle;
   const avgAtmIv = 0.5 * ((Number(fallbackCeIv) || 0) + (Number(fallbackPeIv) || 0));
 
-  // Distinct-tick + 30s + 5m + 15m aggregate deltas (forward-extrinsic comparison eliminates ATM-snap distortion!)
+  // Distinct-tick + 30s + 5m + 15m aggregate deltas (skip pre-open stale Fut=0 & Straddle=0 chain)
   const nowMs = Date.now();
-  const isFreshNseTick = !prevSnap || !prevSnap.nseTimestamp || prevSnap.nseTimestamp !== nseTimestamp;
+  const isValidLiveChain = futObj.ltp > 0 || atmStraddle > 0;
+  const isFreshNseTick = isValidLiveChain && (!prevSnap || !prevSnap.nseTimestamp || prevSnap.nseTimestamp !== nseTimestamp);
+  let dayOpenSpot = chartMetrics && chartMetrics.sessionOpen > 0 ? Number(chartMetrics.sessionOpen) : 0;
+  if (!dayOpenSpot) {
+    try {
+      const rawOpen = props.getProperty(PROP_KEYS.DAY_OPEN_SPOT);
+      const parsedOpen = rawOpen ? JSON.parse(rawOpen) : null;
+      if (parsedOpen && parsedOpen.symbol === symbol && parsedOpen.ymd === todayIst && parsedOpen.spot > 0) {
+        dayOpenSpot = parsedOpen.spot;
+      } else {
+        dayOpenSpot = history.length && history[0].spot > 0 ? history[0].spot : spot;
+        if (dayOpenSpot > 0) {
+          props.setProperty(PROP_KEYS.DAY_OPEN_SPOT, JSON.stringify({ symbol: symbol, ymd: todayIst, spot: dayOpenSpot }));
+        }
+      }
+    } catch (doErr) {
+      dayOpenSpot = history.length && history[0].spot > 0 ? history[0].spot : spot;
+    }
+  }
+  const adaptiveParams = getAdaptiveParams_(props);
   const hasWarm5m = snap5m && Math.abs((nowMs - (snap5m.tsMs || 0)) - 300000) <= 120000;
   const hasWarm15m = snap15m && Math.abs((nowMs - (snap15m.tsMs || 0)) - 900000) <= 240000;
   const dSpot30s = prevDistinct ? spot - prevDistinct.spot : 0;
@@ -1839,7 +2066,7 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   props.setProperty(PROP_KEYS.CYCLE, String(cycle));
   const istNowStr = formatIstTime_(new Date());
 
-  // Paper Trading Engine (2-Stage Ratchet + Chop Hysteresis + Anti-Chase Cooldown + Fast Stall Exit)
+  // Paper Trading Engine (2-Stage Ratchet + Chop Hysteresis + Anti-Chase Cooldown + Fast Stall Exit + v25 Day-Open/Late-Day Guards)
   const paperSummary = runPaperTradeEngine_(ss, cfg, props, {
     nowMs: nowMs,
     istNowStr: istNowStr,
@@ -1848,12 +2075,20 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     expiry: expiry,
     marketStatus: mktInfo.marketStatus || 'LIVE',
     spot: spot,
+    dayOpenSpot: dayOpenSpot,
     rangeMinSpot: rangeMinSpot < Infinity ? rangeMinSpot : 0,
     rangeMaxSpot: rangeMaxSpot > -Infinity ? rangeMaxSpot : 0,
     maxPain: maxPain,
     callWall: callWall.strike,
     putWall: putWall.strike,
     totalNetGex: totalNetGex,
+    pcrChgOi: pcrChgOi,
+    totalCeChgOi: totalCeChgOi,
+    totalPeChgOi: totalPeChgOi,
+    dNetChgOi5m: dNetChgOi5m,
+    dNetChgOi15m: dNetChgOi15m,
+    liveDecoder: liveDecoder,
+    adaptiveParams: adaptiveParams,
     tteMinutes: tte.minutes,
     tteDays: tte.days,
     dSpot5m: dSpot5m,
@@ -2842,28 +3077,40 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     (state.dStraddle5m || 0) < -Math.max(2.0 * spotScale, (state.atmStraddle || 0) * 0.025) ||
     ivCrushing;
   const inBan = Boolean(state.smartMoney && state.smartMoney.inBan);
+  const adaptive = state.adaptiveParams || { scoreBoost: 0, deltaCap: 0.68 };
   const tightChopFilter = nearMaxPainCrush || insideNarrowVise || choppyRegime || straddleCrushing;
-  const reqScore = tightChopFilter ? 84 : state.totalNetGex > 18000 ? cfg.entryThreshold + 5 : cfg.entryThreshold;
+  const reqScore = (tightChopFilter ? 84 : state.totalNetGex > 18000 ? cfg.entryThreshold + 5 : cfg.entryThreshold) + (Number(adaptive.scoreBoost) || 0);
   const reqEdge = state.totalNetGex > 18000 || tightChopFilter ? 18 : 14;
 
-  let persistCount = 0;
-  if (!inBan && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge) {
-    let prevSig = null;
-    try {
-      const rawSig = props.getProperty(PROP_KEYS.SIGNAL_STREAK);
-      prevSig = rawSig ? JSON.parse(rawSig) : null;
-    } catch (e) {}
-    const withinWindow = prevSig && prevSig.side === sideCand && nowMs - (prevSig.tsMs || 0) <= 180000;
-    if (state.isFreshNseTick === false) {
-      // Never double-count an identical frozen NSE tick into a 2-cycle breakout confirmation
-      persistCount = withinWindow ? (Number(prevSig.count) || 1) : 0;
-    } else {
-      persistCount = withinWindow ? (Number(prevSig.count) || 1) + 1 : 1;
-      props.setProperty(PROP_KEYS.SIGNAL_STREAK, JSON.stringify({ side: sideCand, count: persistCount, tsMs: nowMs }));
-    }
-  } else if (state.isFreshNseTick !== false) {
-    props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
-  }
+  // v25 Counter-Trend Structure Guard (stops counter-DayOpen dips vs strong opposite Session OI like Friday T-001)
+  const dayOpenDiffPct = state.dayOpenSpot > 0 ? ((state.spot - state.dayOpenSpot) / state.dayOpenSpot) * 100 : 0;
+  const decAct = state.liveDecoder ? (sideCand === 'CE' ? state.liveDecoder.ceAction : state.liveDecoder.peAction) : '';
+  const counterTrendPe =
+    sideCand === 'PE' &&
+    !wallBreak &&
+    dayOpenDiffPct > 0.05 &&
+    (state.pcrChgOi || 1) >= 1.30 &&
+    (!state.chartMetrics || !state.chartMetrics.orbReady || state.spot >= state.chartMetrics.orb15Low) &&
+    !(state.conviction.topScore >= 89 && decAct === 'ROLL DOWN');
+  const counterTrendCe =
+    sideCand === 'CE' &&
+    !wallBreak &&
+    dayOpenDiffPct < -0.05 &&
+    (state.pcrChgOi || 1) > 0 &&
+    (state.pcrChgOi || 1) <= 0.72 &&
+    (state.totalCeChgOi || 0) > 0 &&
+    (!state.chartMetrics || !state.chartMetrics.orbReady || state.spot <= state.chartMetrics.orb15High) &&
+    !(state.conviction.topScore >= 89 && decAct === 'ROLL UP');
+  const counterTrendBlocked = counterTrendPe || counterTrendCe;
+
+  // v25 Late-Day Exhaustion Guard (after 14:35 IST, only enter >= 84 explicit breakout with NetChgOI alignment — stops T-003 stalls)
+  const explicitRangeBreak =
+    hasRange20m &&
+    (sideCand === 'CE'
+      ? state.spot >= state.rangeMaxSpot + 5 * spotScale
+      : state.spot <= state.rangeMinSpot - 5 * spotScale);
+  const lateNetOiAligned = sideCand === 'CE' ? (state.dNetChgOi5m || 0) >= 0 : (state.dNetChgOi5m || 0) <= 0;
+  const lateDayBlocked = istHHMM >= 1435 && !(state.conviction.topScore >= 85 && (wallBreak || explicitRangeBreak) && lateNetOiAligned);
 
   let cooldownBlocked = false;
   let lastExitObj = null;
@@ -2881,13 +3128,32 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       if (sinceExitMs < 720000 && !(state.conviction.topScore >= 84 && brokePrevBest)) {
         cooldownBlocked = true;
       }
-    } else if (sinceExitMs < 300000 && !brokePrevBest) {
+    } else if (sinceExitMs < 1800000 && !brokePrevBest && state.conviction.topScore < 92) {
       cooldownBlocked = true;
     }
   }
 
+  let persistCount = 0;
+  if (!inBan && !counterTrendBlocked && !lateDayBlocked && !cooldownBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge) {
+    let prevSig = null;
+    try {
+      const rawSig = props.getProperty(PROP_KEYS.SIGNAL_STREAK);
+      prevSig = rawSig ? JSON.parse(rawSig) : null;
+    } catch (e) {}
+    const withinWindow = prevSig && prevSig.side === sideCand && nowMs - (prevSig.tsMs || 0) <= 180000;
+    if (state.isFreshNseTick === false) {
+      // Never double-count an identical frozen NSE tick into a 2-cycle breakout confirmation
+      persistCount = withinWindow ? (Number(prevSig.count) || 1) : 0;
+    } else {
+      persistCount = withinWindow ? (Number(prevSig.count) || 1) + 1 : 1;
+      props.setProperty(PROP_KEYS.SIGNAL_STREAK, JSON.stringify({ side: sideCand, count: persistCount, tsMs: nowMs }));
+    }
+  } else if (state.isFreshNseTick !== false) {
+    props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
+  }
+
   const confirmedSignal = persistCount >= 2 || wallBreak || state.conviction.topScore >= reqScore + 7;
-  if (!inBan && !cooldownBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge && confirmedSignal) {
+  if (!inBan && !counterTrendBlocked && !lateDayBlocked && !cooldownBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge && confirmedSignal) {
     const side = sideCand;
     const slopeOk = side === 'CE' ? (state.dSpot5m || 0) >= -5 * spotScale : (state.dSpot5m || 0) <= 5 * spotScale;
     const notOverextended = wallBreak || (side === 'CE' ? (state.dSpot5m || 0) <= 32 * spotScale : (state.dSpot5m || 0) >= -32 * spotScale);
@@ -2896,7 +3162,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
         ? !state.callWall || state.spot > state.callWall || ((state.callWall - state.spot) / state.spot) * 100 >= 0.14
         : !state.putWall || state.spot < state.putWall || ((state.spot - state.putWall) / state.spot) * 100 >= 0.14;
     const candidates = side === 'CE' ? state.picks.ce : state.picks.pe;
-    const maxEntryDelta = state.tteMinutes <= 180 ? 0.68 : 0.78;
+    const maxEntryDelta = state.tteMinutes <= 180 ? Math.min(0.64, Number(adaptive.deltaCap) || 0.68) : (Number(adaptive.deltaCap) || 0.68);
     const best =
       candidates &&
       candidates.find((c) => {
@@ -3415,11 +3681,11 @@ function buildDefaultSectionDRows_() {
 }
 
 function renderRadarSectionD_(sh, smRows, props, forceLayout) {
-  const needsRadarLayout = Boolean(forceLayout) || (props && props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v23');
+  const needsRadarLayout = Boolean(forceLayout) || (props && props.getProperty(PROP_KEYS.LAYOUT_VER) !== 'v25');
   if (needsRadarLayout) {
-    const widths = [165, 82, 88, 86, 88, 86, 86, 98, 88, 90, 145, 240];
-    widths.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
+    RADAR_COL_WIDTHS.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
     sh.getRange(3, 1, 1, 12).setWrap(true);
+    sh.getRange(4, 1, 23, 12).setWrap(true);
     sh.getRange(18, 1, 1, 12).setWrap(true);
     try {
       sh.setRowHeight(3, 26);
@@ -3481,7 +3747,7 @@ function renderRadarSectionD_(sh, smRows, props, forceLayout) {
         sh.setRowHeight(hr, (hr === 56 || hr === 57 || hr === 59) ? 38 : 34);
       }
     } catch (rhErr) {}
-    if (props) props.setProperty(PROP_KEYS.LAYOUT_VER, 'v23');
+    if (props) props.setProperty(PROP_KEYS.LAYOUT_VER, 'v25');
   }
 }
 
