@@ -44,6 +44,7 @@ const PROP_KEYS = {
   ACTIVE_SESSION_DAY: 'APEX_ACTIVE_SESSION_DAY',
   DAY_OPEN_SPOT: 'APEX_DAY_OPEN_SPOT',
   ADAPTIVE_PARAMS: 'APEX_ADAPTIVE_PARAMS',
+  MIDDAY_HANDOFF_DAY: 'APEX_MIDDAY_HANDOFF_DAY',
 };
 
 const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
@@ -467,6 +468,7 @@ function startFreshDaySession_(targetYmd) {
     PROP_KEYS.FUT_BASE_OI,
     PROP_KEYS.LAST_STATE,
     PROP_KEYS.DAY_OPEN_SPOT,
+    PROP_KEYS.MIDDAY_HANDOFF_DAY,
     'APEX_CLOUD_EOD_DAY',
   ].forEach((k) => props.deleteProperty(k));
   props.setProperty(PROP_KEYS.CYCLE, '0');
@@ -1422,28 +1424,29 @@ function evaluateCloudScheduleIst_(nowDate) {
   const holidayDesc = holMap[ymd] || '';
   const upcoming = Object.keys(holMap).sort().find((k) => k >= ymd);
   const nextHoliday = upcoming ? upcoming + ' (' + holMap[upcoming] + ')' : 'None listed';
-  const ghWakeWindow = !holidayDesc && !isWeekend && hhmmss >= 90500 && hhmmss <= 152500;
+  const ghWakeWindow = !holidayDesc && !isWeekend && hhmmss >= 90000 && hhmmss <= 152500;
+  const middayHandoff = !holidayDesc && !isWeekend && hhmmss >= 122330 && hhmmss <= 122630;
 
   if (holidayDesc) {
-    return { open: false, eodWindow: false, ghWakeWindow: false, stateKey: 'HOL:' + ymd, statusLabel: 'HOLIDAY OFF', bannerTitle: '🏖️ NSE FO HOLIDAY: ' + holidayDesc, message: 'Cloud trigger sleeping cleanly for NSE holiday.', nextHoliday: nextHoliday };
+    return { open: false, eodWindow: false, ghWakeWindow: false, middayHandoff: false, stateKey: 'HOL:' + ymd, statusLabel: 'HOLIDAY OFF', bannerTitle: '🏖️ NSE FO HOLIDAY: ' + holidayDesc, message: 'Cloud trigger sleeping cleanly for NSE holiday.', nextHoliday: nextHoliday };
   }
   if (isWeekend) {
-    return { open: false, eodWindow: false, ghWakeWindow: false, stateKey: 'WKND:' + ymd, statusLabel: 'WEEKEND OFF', bannerTitle: '🌙 WEEKEND — AUTO STANDBY', message: 'Cloud trigger sleeping cleanly over weekend.', nextHoliday: nextHoliday };
+    return { open: false, eodWindow: false, ghWakeWindow: false, middayHandoff: false, stateKey: 'WKND:' + ymd, statusLabel: 'WEEKEND OFF', bannerTitle: '🌙 WEEKEND — AUTO STANDBY', message: 'Cloud trigger sleeping cleanly over weekend.', nextHoliday: nextHoliday };
   }
   if (hhmmss >= 91500 && hhmmss <= 153030) {
-    return { open: true, eodWindow: false, ghWakeWindow: ghWakeWindow, stateKey: 'LIVE', ymd: ymd, nextHoliday: nextHoliday };
+    return { open: true, eodWindow: false, ghWakeWindow: ghWakeWindow, middayHandoff: middayHandoff, stateKey: 'LIVE', ymd: ymd, nextHoliday: nextHoliday };
   }
   if (hhmmss > 153030 && hhmmss <= 153230) {
-    return { open: true, eodWindow: true, ghWakeWindow: false, stateKey: 'EOD:' + ymd, ymd: ymd, nextHoliday: nextHoliday };
+    return { open: true, eodWindow: true, ghWakeWindow: false, middayHandoff: false, stateKey: 'EOD:' + ymd, ymd: ymd, nextHoliday: nextHoliday };
   }
-  return { open: false, eodWindow: false, ghWakeWindow: ghWakeWindow, stateKey: 'CLOSED:' + ymd + ':' + (hhmmss > 153030), statusLabel: 'SLEEPING (OFF)', bannerTitle: '🌙 MARKET CLOSED — AUTO-OFF', message: 'Auto-resumes 09:15 IST next trading day. Next NSE Holiday: ' + nextHoliday, nextHoliday: nextHoliday };
+  return { open: false, eodWindow: false, ghWakeWindow: ghWakeWindow, middayHandoff: false, stateKey: 'CLOSED:' + ymd + ':' + (hhmmss > 153030), statusLabel: 'SLEEPING (OFF)', bannerTitle: '🌙 MARKET CLOSED — AUTO-OFF', message: 'Auto-resumes 09:15 IST next trading day. Next NSE Holiday: ' + nextHoliday, nextHoliday: nextHoliday };
 }
 
-function maybeWakeGitHubStream_(props) {
+function maybeWakeGitHubStream_(props, queueHandoff) {
   const pat = String(props.getProperty(PROP_KEYS.GH_PAT) || '').trim();
   if (!pat) return { attempted: false, reason: 'no_pat' };
   const lastWakeMs = Number(props.getProperty(PROP_KEYS.GH_WAKE_MS) || 0);
-  if (lastWakeMs && Date.now() - lastWakeMs < 360000) {
+  if (!queueHandoff && lastWakeMs && Date.now() - lastWakeMs < 360000) {
     return { attempted: false, reason: 'cooldown' };
   }
   const repo = String(props.getProperty(PROP_KEYS.GH_REPO) || 'avinashdet-debug/apex-option-buyer-terminal').trim();
@@ -1462,7 +1465,9 @@ function maybeWakeGitHubStream_(props) {
       const activeRun = runs.find(
         (r) =>
           r.name === 'APEX Live NSE 30s Market Automation (curl_cffi)' &&
-          (r.status === 'in_progress' || r.status === 'queued' || r.status === 'waiting')
+          (queueHandoff
+            ? (r.status === 'queued' || r.status === 'waiting')
+            : (r.status === 'in_progress' || r.status === 'queued' || r.status === 'waiting'))
       );
       if (activeRun) {
         props.setProperty(PROP_KEYS.GH_WAKE_MS, String(Date.now()));
@@ -1491,6 +1496,17 @@ function runDirectGasRefresh(forceRun) {
   // Strict boolean check: GAS time-driven triggers pass a JS event object, which is NOT true
   const isForced = forceRun === true;
 
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getScriptProperties();
+  const sched = !isForced ? evaluateCloudScheduleIst_(new Date()) : null;
+  // Pre-queue Afternoon GitHub VM before Morning exits at 12:25 IST so handoff takes ~30s instead of 3+ mins
+  if (!isForced && sched && sched.middayHandoff && props.getProperty(PROP_KEYS.MIDDAY_HANDOFF_DAY) !== sched.ymd) {
+    const mh = maybeWakeGitHubStream_(props, true);
+    if (mh && (mh.dispatched || mh.reason === 'already_active')) {
+      props.setProperty(PROP_KEYS.MIDDAY_HANDOFF_DAY, sched.ymd);
+    }
+  }
+
   // Yield cleanly when curl_cffi / Chrome Debugging feeder pushed within last 120 seconds
   let lastCdp = 0;
   try {
@@ -1500,12 +1516,9 @@ function runDirectGasRefresh(forceRun) {
     }
   } catch (ce) {}
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const props = PropertiesService.getScriptProperties();
   let eodYmdPending = '';
   let earlyCfg = null;
   if (!isForced) {
-    const sched = evaluateCloudScheduleIst_(new Date());
     if (sched.ghWakeWindow && !sched.open && props.getProperty(PROP_KEYS.ACTIVE_SESSION_DAY) !== sched.ymd) {
       startFreshDaySession_(sched.ymd);
     }
@@ -2105,22 +2118,24 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     enriched: enriched,
   });
 
-  // Save compact snapshot to CacheService for next 30s delta calculation
-  saveHistoryCache_(symbol, history, {
-    tsMs: Date.now(),
-    nseTimestamp: nseTimestamp,
-    spot: spot,
-    atmStrike: atmStrike,
-    fwdAtmStrike: fwdAtmStrike,
-    fwdExtrinsic: fwdExtrinsic,
-    avgAtmIv: avgAtmIv,
-    futLtp: futObj.ltp,
-    futOi: futObj.oi,
-    atmStraddle: atmStraddle,
-    netChgOi: totalPeChgOi - totalCeChgOi,
-    pcrOi: pcrOi,
-    enriched: enriched.slice(Math.max(0, atmIdx - 22), Math.min(enriched.length, atmIdx + 23)),
-  });
+  // Save compact snapshot to CacheService only for live quoted chains (never cache Fut=0 & Straddle=0 pre-open rows)
+  if (isValidLiveChain) {
+    saveHistoryCache_(symbol, history, {
+      tsMs: Date.now(),
+      nseTimestamp: nseTimestamp,
+      spot: spot,
+      atmStrike: atmStrike,
+      fwdAtmStrike: fwdAtmStrike,
+      fwdExtrinsic: fwdExtrinsic,
+      avgAtmIv: avgAtmIv,
+      futLtp: futObj.ltp,
+      futOi: futObj.oi,
+      atmStraddle: atmStraddle,
+      netChgOi: totalPeChgOi - totalCeChgOi,
+      pcrOi: pcrOi,
+      enriched: enriched.slice(Math.max(0, atmIdx - 22), Math.min(enriched.length, atmIdx + 23)),
+    });
+  }
 
   // Batch write to all sheets
   const latencyMs = Date.now() - tStart;
@@ -2180,7 +2195,9 @@ function processIncomingSnapshot_(payload, sourceLabel) {
 
   renderChainSheet_(ctx);
   renderRadarSheet_(ctx);
-  appendTapeRow_(ctx);
+  if (isValidLiveChain) {
+    appendTapeRow_(ctx);
+  }
   renderTerminalSheet_(ctx);
   updateConfigExpiries_(ss, expiries, payload.nextHoliday, payload.scheduleText);
 
@@ -3923,7 +3940,9 @@ function extractMarketStatus_(mktPayload, giftPayload) {
   const out = { marketStatus: 'LIVE', giftNifty: '--' };
   if (mktPayload && Array.isArray(mktPayload.marketState) && mktPayload.marketState.length) {
     const fo = mktPayload.marketState.find((m) => String(m.market).toLowerCase().indexOf('capital') >= 0) || mktPayload.marketState[0];
-    out.marketStatus = String(fo.marketStatus || 'LIVE').toUpperCase();
+    const mstat = String(fo.marketStatus || 'LIVE').toUpperCase();
+    const mmsg = String(fo.marketStatusMessage || '').toUpperCase();
+    out.marketStatus = mmsg.indexOf('CLOSE') >= 0 || mmsg.indexOf('HALT') >= 0 ? 'CLOSE' : mstat;
   }
   if (mktPayload && mktPayload.giftnifty && mktPayload.giftnifty.LASTPRICE) {
     out.giftNifty = mktPayload.giftnifty.LASTPRICE + ' (' + mktPayload.giftnifty.PERCHANGE + '%)';

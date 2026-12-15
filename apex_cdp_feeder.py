@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -246,7 +247,14 @@ def check_live_market_status(cdp: CdpClient) -> tuple[bool, str]:
         if cm:
             mstat = str(cm.get("marketStatus", "")).strip()
             msg = str(cm.get("marketStatusMessage", mstat)).strip()
-            return mstat.lower() == "open", msg
+            msg_l = msg.lower()
+            if mstat.lower() != "open" or "close" in msg_l or "halt" in msg_l:
+                return False, msg
+            tdate = str(cm.get("tradeDate", "")).strip()
+            m_dt = re.search(r"(\d{2}-[A-Za-z]{3}-\d{4})", tdate)
+            if m_dt and m_dt.group(1).lower() != now_ist().strftime("%d-%b-%Y").lower():
+                return False, f"Stale tradeDate {m_dt.group(1)} ({msg})"
+            return True, msg
     except Exception:
         pass
     return False, "Unknown"

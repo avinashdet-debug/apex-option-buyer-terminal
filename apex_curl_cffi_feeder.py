@@ -774,6 +774,24 @@ def _solve_atm_iv(side: str, px: float, s: float, k: float, t: float, fallback: 
     return 0.5 * (lo + hi)
 
 
+def _is_nse_market_open_payload(st: dict | None, today_ist: date | None = None) -> tuple[bool, str]:
+    states = (st or {}).get("marketState") or []
+    cm = next((m for m in states if "capital" in str(m.get("market", "")).lower()), states[0] if states else None)
+    if not cm:
+        return False, "Unknown"
+    mstat = str(cm.get("marketStatus", "")).strip()
+    msg = str(cm.get("marketStatusMessage", mstat)).strip()
+    msg_l = msg.lower()
+    if mstat.lower() != "open" or "close" in msg_l or "halt" in msg_l:
+        return False, msg
+    tdate = str(cm.get("tradeDate", "")).strip()
+    m_dt = re.search(r"(\d{2}-[A-Za-z]{3}-\d{4})", tdate)
+    if m_dt and today_ist is not None:
+        if m_dt.group(1).lower() != today_ist.strftime("%d-%b-%Y").lower():
+            return False, f"Stale tradeDate {m_dt.group(1)} ({msg})"
+    return True, msg
+
+
 class NseCurlClient:
     """Headless Chrome-impersonating NSE session backed by curl_cffi."""
 
@@ -1068,12 +1086,7 @@ class NseCurlClient:
     def check_live_market_status(self) -> tuple[bool, str]:
         try:
             st = self.get_json("/api/marketStatus", timeout=12.0)
-            states = (st or {}).get("marketState") or []
-            cm = next((m for m in states if "capital" in str(m.get("market", "")).lower()), states[0] if states else None)
-            if cm:
-                mstat = str(cm.get("marketStatus", "")).strip()
-                msg = str(cm.get("marketStatusMessage", mstat)).strip()
-                return mstat.lower() == "open", msg
+            return _is_nse_market_open_payload(st, now_ist().date())
         except Exception:
             pass
         return False, "Unknown"
