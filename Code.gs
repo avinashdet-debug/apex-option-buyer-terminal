@@ -277,7 +277,7 @@ function archiveAndLearnDaySession_(ss, props) {
   if (spotLow === Infinity) spotLow = spotOpen;
 
   let trades = 0, wins = 0, netPnl = 0;
-  let counterTrendLosses = 0, lateDayLosses = 0, stallLosses = 0;
+  let counterTrendLosses = 0, lateDayLosses = 0, stallLosses = 0, invalidatedLosses = 0;
   const tagParts = [];
   if (paperLast >= 4) {
     const pRows = paperSh.getRange(4, 1, paperLast - 3, 14).getValues();
@@ -297,6 +297,7 @@ function archiveAndLearnDaySession_(ss, props) {
       } else {
         tagParts.push(tid + ':' + side + '(' + pnl + ')');
         if (rsn.indexOf('STALLED') >= 0) stallLosses++;
+        if (rsn.indexOf('INVALIDATED') >= 0) invalidatedLosses++;
         const hhmm = Number(entryT.slice(0, 5).replace(':', '')) || 0;
         if (hhmm >= 1435) lateDayLosses++;
         if (spotClose > spotOpen && side === 'PE') counterTrendLosses++;
@@ -312,6 +313,7 @@ function archiveAndLearnDaySession_(ss, props) {
   if (counterTrendLosses > 0) insights.push('Blocked future counter-open dips (+Open PE/+BelowOpen CE)');
   if (lateDayLosses > 0) insights.push('Late >=14:35 stall caught -> breakout-only late gate');
   if (stallLosses >= 2) insights.push('Chop/stall filter tightened (+Score threshold)');
+  if (invalidatedLosses > 0) insights.push('Blocked post-flush/Long-GEX extreme bounce chases');
   if (!insights.length) insights.push(trades ? 'Aligned with intraday trend regime (' + chopPct + '% chop filtered)' : 'No trade triggered (' + chopPct + '% chop)');
 
   const rowVals = [
@@ -1966,7 +1968,8 @@ function processIncomingSnapshot_(payload, sourceLabel) {
 
   // Distinct-tick + 30s + 5m + 15m aggregate deltas (skip pre-open stale Fut=0 & Straddle=0 chain)
   const nowMs = Date.now();
-  const isValidLiveChain = futObj.ltp > 0 || atmStraddle > 0;
+  const hasMappedFut = Boolean(FUT_INDEX_MAP[symbol]);
+  const isValidLiveChain = hasMappedFut ? (futObj.ltp > 0 && atmStraddle > 0) : (futObj.ltp > 0 || atmStraddle > 0);
   const isFreshNseTick = isValidLiveChain && (!prevSnap || !prevSnap.nseTimestamp || prevSnap.nseTimestamp !== nseTimestamp);
   let dayOpenSpot = chartMetrics && chartMetrics.sessionOpen > 0 ? Number(chartMetrics.sessionOpen) : 0;
   if (!dayOpenSpot) {
@@ -3129,6 +3132,25 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   const lateNetOiAligned = sideCand === 'CE' ? (state.dNetChgOi5m || 0) >= 0 : (state.dNetChgOi5m || 0) <= 0;
   const lateDayBlocked = istHHMM >= 1435 && !(state.conviction.topScore >= 85 && (wallBreak || explicitRangeBreak) && lateNetOiAligned);
 
+  // v26 Post-Flush Bounce & Extreme Long-Gamma Pinning Guard (blocks 15-Dec T-001 style bottom/top chases)
+  const swing20m = hasRange20m ? Math.max(0, state.rangeMaxSpot - state.rangeMinSpot) : 0;
+  const distFrom20mExt = hasRange20m
+    ? Math.max(0, sideCand === 'CE' ? state.rangeMaxSpot - state.spot : state.spot - state.rangeMinSpot)
+    : 0;
+  const exhaustedBounceBlocked =
+    !wallBreak &&
+    hasRange20m &&
+    swing20m >= 40 * spotScale &&
+    distFrom20mExt >= 10 * spotScale &&
+    !(state.totalNetGex < 0 && state.conviction.topScore >= 89);
+  const extremeLongGammaPinBlocked =
+    !wallBreak &&
+    hasRange20m &&
+    (state.totalNetGex || 0) >= 50000 &&
+    distFrom20mExt > 4 * spotScale &&
+    state.conviction.topScore < 90;
+  const chasePinBlocked = exhaustedBounceBlocked || extremeLongGammaPinBlocked;
+
   let cooldownBlocked = false;
   let lastExitObj = null;
   try {
@@ -3151,7 +3173,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   }
 
   let persistCount = 0;
-  if (!inBan && !counterTrendBlocked && !lateDayBlocked && !cooldownBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge) {
+  if (!inBan && !counterTrendBlocked && !lateDayBlocked && !cooldownBlocked && !chasePinBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge) {
     let prevSig = null;
     try {
       const rawSig = props.getProperty(PROP_KEYS.SIGNAL_STREAK);
@@ -3170,7 +3192,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   }
 
   const confirmedSignal = persistCount >= 2 || wallBreak || state.conviction.topScore >= reqScore + 7;
-  if (!inBan && !counterTrendBlocked && !lateDayBlocked && !cooldownBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge && confirmedSignal) {
+  if (!inBan && !counterTrendBlocked && !lateDayBlocked && !cooldownBlocked && !chasePinBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge && confirmedSignal) {
     const side = sideCand;
     const slopeOk = side === 'CE' ? (state.dSpot5m || 0) >= -5 * spotScale : (state.dSpot5m || 0) <= 5 * spotScale;
     const notOverextended = wallBreak || (side === 'CE' ? (state.dSpot5m || 0) <= 32 * spotScale : (state.dSpot5m || 0) >= -32 * spotScale);
