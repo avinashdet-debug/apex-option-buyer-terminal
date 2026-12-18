@@ -302,7 +302,10 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   window.__apexInstCache = window.__apexInstCache || null;
   const isChartEligible = cfg.assetType.toLowerCase().startsWith('ind') && cfg.idxName !== 'NIFTY MIDCAP SELECT';
   const cachedChart = isChartEligible ? window.__apexChartCache[cfg.idxName] : null;
+  const cachedVix = window.__apexChartCache['INDIA VIX'];
   const needChart = isChartEligible && (!cachedChart || (Date.now() - cachedChart.at) > 90000);
+  const needVix = !cachedVix || (Date.now() - cachedVix.at) > 90000;
+  const needPreOpen = !window.__apexPreOpenFo || (window.__apexPreOpenFo.day !== new Date().toISOString().slice(0, 10) && (Date.now() - (window.__apexPreOpenFo.failAt || 0)) > 120000);
   const needInst = !window.__apexInstCache || (Date.now() - window.__apexInstCache.at) > 60000;
 
   const isEqOpt = cfg.assetType.toLowerCase().startsWith('equit');
@@ -317,6 +320,8 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     fetchJson('/api/NextApi/apiClient/OptionGreekApi?functionName=getOptionGreekTableData&symbol=' + encodeURIComponent(cfg.symbol) + '&params=expiryDate=' + encodeURIComponent(expiry)).catch(() => null),
     fetchJson('/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol=' + encodeURIComponent(cfg.idxName)).catch(() => null),
     needChart ? fetchJson('/api/chart-databyindex-dynamic?index=' + encodeURIComponent(cfg.idxName)).catch(() => null) : Promise.resolve(null),
+    needVix ? fetchJson('/api/chart-databyindex-dynamic?index=INDIA%20VIX').catch(() => null) : Promise.resolve(null),
+    needPreOpen ? fetchJson('/api/market-data-pre-open?key=FO').catch(() => null) : Promise.resolve(null),
     fetchJson('/api/live-analysis-oi-spurts-contracts?type=option').catch(() => null),
     fetchJson('/api/live-analysis-oi-spurts-underlyings').catch(() => null),
     fetchJson('/api/NextApi/apiClient?functionName=getGiftNifty').catch(() => null),
@@ -324,11 +329,12 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     needInst ? fetchJson('/api/snapshot-capital-market-largedeal').catch(() => null) : Promise.resolve(null),
     needInst ? fetchJson('/api/live-analysis-most-active-underlying').catch(() => null) : Promise.resolve(null),
     needInst ? fetchJson('/api/NextApi/apiClient?functionName=getMarketTurnover').catch(() => null) : Promise.resolve(null),
+    needInst ? fetchJson('/api/NextApi/apiClient?functionName=getMarketTurnoverSummary').catch(() => null) : Promise.resolve(null),
     needInst ? fetchJson('/api/snapshot-derivatives-equity?index=' + ceQ).catch(() => null) : Promise.resolve(null),
     needInst ? fetchJson('/api/snapshot-derivatives-equity?index=' + peQ).catch(() => null) : Promise.resolve(null),
   ];
 
-  const [rawOc, rawIndices, marketStatus, futures, rawGreeks, rawMw, rawChart, rawSpC, rawSpU, rawGift, rawFiiDii, rawLd, rawMau, rawTurn, rawCallsVol, rawPutsVol] = await Promise.all(tasks);
+  const [rawOc, rawIndices, marketStatus, futures, rawGreeks, rawMw, rawChart, rawVixChart, rawPreOpen, rawSpC, rawSpU, rawGift, rawFiiDii, rawLd, rawMau, rawTurn, rawTurnSum, rawCallsVol, rawPutsVol] = await Promise.all(tasks);
 
   const spot = Number((rawOc && rawOc.records && rawOc.records.underlyingValue) || 0);
   const fRows = (rawOc && rawOc.filtered && rawOc.filtered.data) || (rawOc && rawOc.records && rawOc.records.data) || [];
@@ -350,7 +356,8 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   if (rawGreeks && Array.isArray(rawGreeks.data)) {{
     const gSpot = Number(rawGreeks.underlyingValue || spot || 0);
     const diffs = [];
-    let atmCeIv = 0, atmCeIvVwap = 0, atmPeIv = 0, atmPeIvVwap = 0, dCe = Infinity, dPe = Infinity, netVanna = 0, netCharm = 0;
+    const volgas = [], zommas = [];
+    let atmCeIv = 0, atmCeIvVwap = 0, atmCeTwapIv = 0, atmPeIv = 0, atmPeIvVwap = 0, atmPeTwapIv = 0, dCe = Infinity, dPe = Infinity, netVanna = 0, netCharm = 0;
     const normIv = (v) => {{ const n = Number(v) || 0; return n > 0 && n < 2.5 ? n * 100 : n; }};
     rawGreeks.data.forEach((row) => {{
       const k = Number(row.strikePrice);
@@ -369,15 +376,20 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         if (twapIv > 0) entry.twapIv = Number(twapIv.toFixed(2));
         if (leg.ogdVanna != null) entry.vanna = Number(Number(leg.ogdVanna).toFixed(6));
         if (leg.ogdCharm != null) entry.charm = Number(Number(leg.ogdCharm).toFixed(6));
+        if (leg.ogdVolga != null) entry.volga = Number(Number(leg.ogdVolga).toFixed(6));
+        if (leg.ogdZomma != null) entry.zomma = Number(Number(leg.ogdZomma).toFixed(6));
+        if (leg.ogdTgr != null) entry.tgr = Number(Number(leg.ogdTgr).toFixed(2));
         if (Object.keys(entry).length) greekLookup[kStr + '_' + side] = entry;
         if (nearAtm) {{
           const sgn = side === 'CE' ? 1 : -1;
           if (leg.ogdVanna != null) netVanna += Number(leg.ogdVanna) * sgn;
           if (leg.ogdCharm != null) netCharm += Number(leg.ogdCharm) * sgn;
+          if (leg.ogdVolga != null) volgas.push(Number(leg.ogdVolga));
+          if (leg.ogdZomma != null) zommas.push(Number(leg.ogdZomma));
           if (iv > 0 && ivVwap > 0) diffs.push(iv - ivVwap);
           const dist = gSpot > 0 ? Math.abs(k - gSpot) : 999999;
-          if (side === 'CE' && iv > 0 && dist < dCe) {{ dCe = dist; atmCeIv = iv; atmCeIvVwap = ivVwap; }}
-          if (side === 'PE' && iv > 0 && dist < dPe) {{ dPe = dist; atmPeIv = iv; atmPeIvVwap = ivVwap; }}
+          if (side === 'CE' && iv > 0 && dist < dCe) {{ dCe = dist; atmCeIv = iv; atmCeIvVwap = ivVwap; atmCeTwapIv = twapIv; }}
+          if (side === 'PE' && iv > 0 && dist < dPe) {{ dPe = dist; atmPeIv = iv; atmPeIvVwap = ivVwap; atmPeTwapIv = twapIv; }}
         }}
       }});
     }});
@@ -387,9 +399,13 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       atmCeIvVwap: Number(atmCeIvVwap.toFixed(2)),
       atmPeIv: Number(atmPeIv.toFixed(2)),
       atmPeIvVwap: Number(atmPeIvVwap.toFixed(2)),
+      atmCeTwapIv: Number(atmCeTwapIv.toFixed(2)),
+      atmPeTwapIv: Number(atmPeTwapIv.toFixed(2)),
       ivVsVwap: diffs.length ? Number((diffs.reduce((a, b) => a + b, 0) / diffs.length).toFixed(3)) : 0,
       netVanna: Number(netVanna.toFixed(5)),
       netCharm: Number(netCharm.toFixed(5)),
+      avgVolga: volgas.length ? Number((volgas.reduce((a, b) => a + b, 0) / volgas.length).toFixed(5)) : 0,
+      avgZomma: zommas.length ? Number((zommas.reduce((a, b) => a + b, 0) / zommas.length).toFixed(5)) : 0,
     }};
   }}
 
@@ -423,49 +439,82 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     }}
   }}
 
-  // 1s Chart ORB & Chop Metrics (strictly gated to index assets so Equity mode never leaks cached NIFTY 50 metrics)
+  // 1s Chart ORB & Chop Metrics helper (reused for spot index and INDIA VIX)
+  const extractChartMetrics = (rawCh) => {{
+    if (!rawCh || !Array.isArray(rawCh.grapthData)) return null;
+    const nm = rawCh.grapthData.filter((pt) => Array.isArray(pt) && pt.length >= 2 && pt[1] && (pt.length < 3 || pt[2] === 'NM')).map((pt) => [Number(pt[0]), Number(pt[1])]);
+    if (nm.length < 2) return null;
+    const firstTs = nm[0][0], lastTs = nm[nm.length - 1][0], currPx = nm[nm.length - 1][1];
+    const orbPts = nm.filter((x) => x[0] <= firstTs + 900000).map((x) => x[1]);
+    const pxAt = (msBack) => {{
+      const tgt = lastTs - msBack; let bPx = nm[0][1], bDf = Infinity;
+      for (let i = 0; i < nm.length; i++) {{
+        const d = Math.abs(nm[i][0] - tgt);
+        if (d < bDf) {{ bDf = d; bPx = nm[i][1]; }} else if (nm[i][0] > tgt) break;
+      }}
+      return bPx;
+    }};
+    const winEr = (msBack) => {{
+      const cut = lastTs - msBack; const bars = []; let lt = -1;
+      for (let i = 0; i < nm.length; i++) {{
+        if (nm[i][0] < cut) continue;
+        if (lt < 0 || nm[i][0] - lt >= 28000) {{ bars.push(nm[i][1]); lt = nm[i][0]; }}
+      }}
+      if (!bars.length || bars[bars.length - 1] !== currPx) bars.push(currPx);
+      if (bars.length < 2) return [1, 0, bars.length];
+      let pLen = 0; for (let i = 1; i < bars.length; i++) pLen += Math.abs(bars[i] - bars[i - 1]);
+      const net = Math.abs(bars[bars.length - 1] - bars[0]);
+      return [pLen > 0 ? net / pLen : 1, pLen, bars.length];
+    }};
+    const [er15, path15, cnt15] = winEr(960000);
+    const minChopPath = 28 * (currPx > 0 ? currPx / 25000 : 1);
+    return {{
+      sessionOpen: nm[0][1],
+      orbReady: (lastTs - firstTs) >= 900000 && orbPts.length > 0,
+      orb15High: orbPts.length ? Math.max(...orbPts) : currPx,
+      orb15Low: orbPts.length ? Math.min(...orbPts) : currPx,
+      dSpot5m: Number((currPx - pxAt(300000)).toFixed(2)),
+      dSpot15m: Number((currPx - pxAt(900000)).toFixed(2)),
+      er15m: Number(er15.toFixed(4)),
+      path15m: Number(path15.toFixed(2)),
+      pts15m: cnt15,
+      isChoppy: cnt15 >= 6 && path15 >= minChopPath && er15 < 0.28,
+    }};
+  }};
   let chartMetrics = (isChartEligible && cachedChart) ? cachedChart.data : null;
-  if (isChartEligible && rawChart && Array.isArray(rawChart.grapthData)) {{
-    const nm = rawChart.grapthData.filter((pt) => Array.isArray(pt) && pt.length >= 2 && pt[1] && (pt.length < 3 || pt[2] === 'NM')).map((pt) => [Number(pt[0]), Number(pt[1])]);
-    if (nm.length >= 2) {{
-      const firstTs = nm[0][0], lastTs = nm[nm.length - 1][0], currPx = nm[nm.length - 1][1];
-      const orbPts = nm.filter((x) => x[0] <= firstTs + 900000).map((x) => x[1]);
-      const pxAt = (msBack) => {{
-        const tgt = lastTs - msBack; let bPx = nm[0][1], bDf = Infinity;
-        for (let i = 0; i < nm.length; i++) {{
-          const d = Math.abs(nm[i][0] - tgt);
-          if (d < bDf) {{ bDf = d; bPx = nm[i][1]; }} else if (nm[i][0] > tgt) break;
-        }}
-        return bPx;
+  if (isChartEligible && rawChart) {{
+    const cm = extractChartMetrics(rawChart);
+    if (cm) {{ chartMetrics = cm; window.__apexChartCache[cfg.idxName] = {{ at: Date.now(), data: cm }}; }}
+  }}
+  let vixMetrics = cachedVix ? cachedVix.data : null;
+  if (rawVixChart) {{
+    const vm = extractChartMetrics(rawVixChart);
+    if (vm) {{ vixMetrics = vm; window.__apexChartCache['INDIA VIX'] = {{ at: Date.now(), data: vm }}; }}
+  }}
+  let preOpenFo = (window.__apexPreOpenFo && window.__apexPreOpenFo.data) ? window.__apexPreOpenFo.data : null;
+  if (rawPreOpen && (Array.isArray(rawPreOpen.data) || rawPreOpen.advances != null)) {{
+    const adv = Number(rawPreOpen.advances) || 0, dec = Number(rawPreOpen.declines) || 0, unch = Number(rawPreOpen.unchanged) || 0;
+    if ((rawPreOpen.data || []).length || adv + dec + unch > 0) {{
+      let bq = 0, sq = 0; const movers = [];
+      (rawPreOpen.data || []).forEach((it) => {{
+        const md = (it && it.metadata) || {{}}, po = (it && it.detail && it.detail.preOpenMarket) || {{}};
+        bq += Number(po.totalBuyQuantity) || 0; sq += Number(po.totalSellQuantity) || 0;
+        const sym = String(md.symbol || '').toUpperCase(), pc = Number(md.pChange) || 0;
+        if (sym && Math.abs(pc) > 0) movers.push([Math.abs(pc), sym, pc]);
+      }});
+      movers.sort((a, b) => b[0] - a[0]);
+      preOpenFo = {{
+        timestamp: String(rawPreOpen.timestamp || ''),
+        advances: adv, declines: dec, unchanged: unch,
+        advPct: (adv + dec) > 0 ? Number((100 * adv / (adv + dec)).toFixed(1)) : 50,
+        buySellRatio: sq > 0 ? Number((bq / sq).toFixed(2)) : 1,
+        totalValCr: Number(((Number(rawPreOpen.totalTradedValue) || 0) / 1e7).toFixed(1)),
+        topGappers: movers.slice(0, 3).map((m) => m[1] + ' ' + (m[2] >= 0 ? '+' : '') + m[2].toFixed(1) + '%'),
       }};
-      const winEr = (msBack) => {{
-        const cut = lastTs - msBack; const bars = []; let lt = -1;
-        for (let i = 0; i < nm.length; i++) {{
-          if (nm[i][0] < cut) continue;
-          if (lt < 0 || nm[i][0] - lt >= 28000) {{ bars.push(nm[i][1]); lt = nm[i][0]; }}
-        }}
-        if (!bars.length || bars[bars.length - 1] !== currPx) bars.push(currPx);
-        if (bars.length < 2) return [1, 0, bars.length];
-        let pLen = 0; for (let i = 1; i < bars.length; i++) pLen += Math.abs(bars[i] - bars[i - 1]);
-        const net = Math.abs(bars[bars.length - 1] - bars[0]);
-        return [pLen > 0 ? net / pLen : 1, pLen, bars.length];
-      }};
-      const [er15, path15, cnt15] = winEr(960000);
-      const minChopPath = 28 * (currPx > 0 ? currPx / 25000 : 1);
-      chartMetrics = {{
-        sessionOpen: nm[0][1],
-        orbReady: (lastTs - firstTs) >= 900000 && orbPts.length > 0,
-        orb15High: orbPts.length ? Math.max(...orbPts) : currPx,
-        orb15Low: orbPts.length ? Math.min(...orbPts) : currPx,
-        dSpot5m: Number((currPx - pxAt(300000)).toFixed(2)),
-        dSpot15m: Number((currPx - pxAt(900000)).toFixed(2)),
-        er15m: Number(er15.toFixed(4)),
-        path15m: Number(path15.toFixed(2)),
-        pts15m: cnt15,
-        isChoppy: cnt15 >= 6 && path15 >= minChopPath && er15 < 0.28,
-      }};
-      window.__apexChartCache[cfg.idxName] = {{ at: Date.now(), data: chartMetrics }};
+      window.__apexPreOpenFo = {{ day: new Date().toISOString().slice(0, 10), data: preOpenFo, failAt: 0 }};
     }}
+  }} else if (needPreOpen) {{
+    window.__apexPreOpenFo = {{ day: '', data: preOpenFo, failAt: Date.now() }};
   }}
 
   // OI Spurts filtered by active expiry (+ underlying aggregate)
@@ -556,7 +605,15 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         if (bs.includes('BUY')) instBuy += vCr; else if (bs.includes('SELL')) instSell += vCr;
       }}
     }});
-    const topUnderlyings = ((rawMau && rawMau.data) || []).slice(0, 4).map((u) => String(u.symbol || '').toUpperCase() + ':' + Math.round((Number(u.totTurnover) || 0) / 1e7) + 'Cr');
+    let symFutCr = 0, symOptCr = 0;
+    const topUnderlyings = ((rawMau && rawMau.data) || []).map((u) => {{
+      const us = String(u.symbol || '').toUpperCase();
+      if (us === cfg.symbol) {{
+        symFutCr = Number(((Number(u.futTurnover) || 0) / 1e7).toFixed(1));
+        symOptCr = Number(((Number(u.preTurnover) || 0) / 1e7).toFixed(1));
+      }}
+      return us + ':' + Math.round((Number(u.totTurnover) || 0) / 1e7) + 'Cr';
+    }}).slice(0, 4);
     const sumOptVol = (rawSnap) => {{
       let rows = [];
       if (rawSnap && typeof rawSnap === 'object') {{
@@ -568,8 +625,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       let totCr = 0, totLots = 0, topStr = '', topV = 0;
       rows.forEach((r) => {{
         if (!r || String(r.underlying || r.symbol || '').toUpperCase() !== cfg.symbol) return;
-        let vCr = (Number(r.totalTurnover || r.value || r.turnover) || 0) / 1e7;
-        if (vCr <= 0) vCr = (Number(r.premiumTurnover) || 0) / 100;
+        const vCr = (Number(r.totalTurnover || r.value || r.turnover) || 0) / 1e7;
         totCr += vCr;
         totLots += Number(r.numberOfContractsTraded) || 0;
         if (vCr > topV && r.strikePrice != null) {{ topV = vCr; topStr = Number(r.strikePrice) + ' (' + Math.round(vCr) + 'Cr)'; }}
@@ -578,12 +634,25 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     }};
     const [callsCr, callsLots, topActiveCe] = sumOptVol(rawCallsVol);
     const [putsCr, putsLots, topActivePe] = sumOptVol(rawPutsVol);
-    let eqAvg = 0, foAvg = 0;
+    let eqAvg = 0, foAvg = 0, eqOtr = 0, foOtr = 0;
     (((rawTurn && rawTurn.data && rawTurn.data.data) || [])).forEach((seg) => {{
       const nm = String(seg.segment || '').toLowerCase();
-      if (nm === 'equity') eqAvg = Math.round(Number(seg.averageTrade) || 0);
-      else if (nm.includes('derivatives')) foAvg = Math.round(Number(seg.averageTrade) || 0);
+      const trds = Number(seg.totalTrade) || 0, ords = Number(seg.noOfOrders) || 0;
+      if (nm === 'equity') {{ eqAvg = Math.round(Number(seg.averageTrade) || 0); if (trds > 0 && ords > 0) eqOtr = Number((ords / trds).toFixed(1)); }}
+      else if (nm.includes('derivatives')) {{ foAvg = Math.round(Number(seg.averageTrade) || 0); if (trds > 0 && ords > 0) foOtr = Number((ords / trds).toFixed(1)); }}
     }});
+    let idxOptPremRelPct = 0, foRelVolPct = 0, eqRelValPct = 0;
+    if (rawTurnSum && rawTurnSum.data) {{
+      const eqIt = (rawTurnSum.data.equities || []).find((x) => String(x.instrument || '').toLowerCase() === 'equity');
+      if (eqIt && Number(eqIt.prevNotionalTurnover) > 0) eqRelValPct = Number((((Number(eqIt.notionalTurnover) - Number(eqIt.prevNotionalTurnover)) / Number(eqIt.prevNotionalTurnover)) * 100).toFixed(1));
+      let fv = 0, fpv = 0;
+      (rawTurnSum.data.equityDerivatives || []).forEach((x) => {{
+        const inst = String(x.instrument || '').toLowerCase();
+        if (inst === 'index options' && Number(x.prevPremiumTurnover) > 0) idxOptPremRelPct = Number((((Number(x.premiumTurnover) - Number(x.prevPremiumTurnover)) / Number(x.prevPremiumTurnover)) * 100).toFixed(1));
+        if (['index futures', 'stock futures', 'index options', 'stock options'].includes(inst)) {{ fv += Number(x.volume) || 0; fpv += Number(x.prevVolume) || 0; }}
+      }});
+      if (fpv > 0) foRelVolPct = Number((((fv - fpv) / fpv) * 100).toFixed(1));
+    }}
     liveInstFlow = {{
       asOnDate: (rawLd && rawLd.as_on_date) || '',
       blockCount: blkCnt,
@@ -595,6 +664,8 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       instSellCr: Number(instSell.toFixed(1)),
       blockNetCr: Number((instBuy - instSell).toFixed(1)),
       topBlock: topInst || topBlk,
+      symFutCr,
+      symOptCr,
       topUnderlyings,
       callsValCr: callsCr,
       putsValCr: putsCr,
@@ -605,6 +676,11 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       topActivePe,
       eqAvgTrade: eqAvg,
       foAvgTrade: foAvg,
+      eqOrdersToTrade: eqOtr,
+      foOrdersToTrade: foOtr,
+      idxOptPremRelPct,
+      foRelVolPct,
+      eqRelValPct,
     }};
     window.__apexInstCache = {{ at: Date.now(), data: liveInstFlow }};
   }}
@@ -717,6 +793,8 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     greekSummary: greekSummary,
     constituents: constituents,
     chartMetrics: chartMetrics,
+    vixMetrics: vixMetrics,
+    preOpenFo: preOpenFo,
     oiSpurts: oiSpurts,
     giftNifty: giftNifty,
     smartMoney: smartMoney,

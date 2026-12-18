@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,6 +46,7 @@ CONFIG_FILE = Path(__file__).with_name("bridge_config.json")
 HOLIDAY_CACHE_FILE = Path(__file__).with_name("nse_holidays_cache.json")
 SMART_MONEY_CACHE_FILE = Path(tempfile.gettempdir()) / "apex_smart_money_cache.json"
 MKTLOTS_CACHE_FILE = Path(tempfile.gettempdir()) / "apex_mktlots_cache.json"
+DAILY_META_CACHE_FILE = Path(tempfile.gettempdir()) / "apex_daily_meta_cache.json"
 
 FUT_INDEX_MAP = {
     "NIFTY": "nse50_fut",
@@ -149,8 +151,11 @@ def _extract_option_greeks(raw_greeks: dict | None, target_strikes: set[str]) ->
     spot = _num((raw_greeks or {}).get("underlyingValue"), 0.0)
     atm_diffs: list[float] = []
     atm_ce_iv, atm_ce_vwap, atm_pe_iv, atm_pe_vwap = 0.0, 0.0, 0.0, 0.0
+    atm_ce_twap, atm_pe_twap = 0.0, 0.0
     atm_best_ce_dist, atm_best_pe_dist = float("inf"), float("inf")
     net_vanna, net_charm = 0.0, 0.0
+    volga_vals: list[float] = []
+    zomma_vals: list[float] = []
 
     for row in rows:
         k_val = _num(row.get("strikePrice"), 0.0)
@@ -197,15 +202,19 @@ def _extract_option_greeks(raw_greeks: dict | None, target_strikes: set[str]) ->
                     net_vanna += _num(vanna) * (1.0 if side == "CE" else -1.0)
                 if charm is not None:
                     net_charm += _num(charm) * (1.0 if side == "CE" else -1.0)
+                if volga is not None:
+                    volga_vals.append(_num(volga))
+                if zomma is not None:
+                    zomma_vals.append(_num(zomma))
                 if iv > 0 and iv_vwap > 0:
                     atm_diffs.append(iv - iv_vwap)
                 dist = abs(k_val - spot) if spot > 0 else 999999.0
                 if side == "CE" and iv > 0 and dist < atm_best_ce_dist:
                     atm_best_ce_dist = dist
-                    atm_ce_iv, atm_ce_vwap = iv, iv_vwap
+                    atm_ce_iv, atm_ce_vwap, atm_ce_twap = iv, iv_vwap, twap_iv
                 elif side == "PE" and iv > 0 and dist < atm_best_pe_dist:
                     atm_best_pe_dist = dist
-                    atm_pe_iv, atm_pe_vwap = iv, iv_vwap
+                    atm_pe_iv, atm_pe_vwap, atm_pe_twap = iv, iv_vwap, twap_iv
 
     avg_spread = (sum(atm_diffs) / len(atm_diffs)) if atm_diffs else 0.0
     summary = {
@@ -214,9 +223,13 @@ def _extract_option_greeks(raw_greeks: dict | None, target_strikes: set[str]) ->
         "atmCeIvVwap": round(atm_ce_vwap, 2),
         "atmPeIv": round(atm_pe_iv, 2),
         "atmPeIvVwap": round(atm_pe_vwap, 2),
+        "atmCeTwapIv": round(atm_ce_twap, 2),
+        "atmPeTwapIv": round(atm_pe_twap, 2),
         "ivVsVwap": round(avg_spread, 3),
         "netVanna": round(net_vanna, 5),
         "netCharm": round(net_charm, 5),
+        "avgVolga": round(sum(volga_vals) / len(volga_vals), 5) if volga_vals else 0.0,
+        "avgZomma": round(sum(zomma_vals) / len(zomma_vals), 5) if zomma_vals else 0.0,
     }
     return by_key, summary
 
@@ -483,6 +496,117 @@ _INST_CLIENT_RE = re.compile(
 )
 
 
+def _extract_preopen_fo(raw_po: dict | None) -> dict | None:
+    """Summarize 09:09 IST F&O pre-open equilibrium breadth, orderbook buy/sell ratio & top gappers."""
+    if not isinstance(raw_po, dict):
+        return None
+    items = raw_po.get("data") or []
+    adv = int(_num(raw_po.get("advances"), 0))
+    dec = int(_num(raw_po.get("declines"), 0))
+    unch = int(_num(raw_po.get("unchanged"), 0))
+    if not items and adv + dec + unch == 0:
+        return None
+    buy_qty, sell_qty = 0.0, 0.0
+    movers: list[tuple[float, str, float]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        md = it.get("metadata") or {}
+        po = ((it.get("detail") or {}).get("preOpenMarket")) or {}
+        buy_qty += _num(po.get("totalBuyQuantity"), 0.0)
+        sell_qty += _num(po.get("totalSellQuantity"), 0.0)
+        sym = str(md.get("symbol") or "").upper()
+        pchg = _num(md.get("pChange"), 0.0)
+        if sym and abs(pchg) > 0:
+            movers.append((abs(pchg), sym, pchg))
+    movers.sort(reverse=True)
+    tot_cnt = adv + dec
+    return {
+        "timestamp": str(raw_po.get("timestamp") or ""),
+        "advances": adv,
+        "declines": dec,
+        "unchanged": unch,
+        "advPct": round((adv / tot_cnt) * 100.0, 1) if tot_cnt > 0 else 50.0,
+        "buySellRatio": round(buy_qty / sell_qty, 2) if sell_qty > 0 else 1.0,
+        "totalValCr": round(_num(raw_po.get("totalTradedValue"), 0.0) / 1e7, 1),
+        "topGappers": [f"{sym} {pchg:+.1f}%" for _, sym, pchg in movers[:3]],
+    }
+
+
+def _extract_turnover_summary(raw_ts: dict | None) -> dict:
+    """Extract D-1 relative volume/premium turnover and derivatives HFT order-to-trade ratios."""
+    out = {"idxOptPremRelPct": 0.0, "foRelVolPct": 0.0, "eqRelValPct": 0.0}
+    data = (raw_ts or {}).get("data") or {}
+    if not isinstance(data, dict):
+        return out
+    for it in data.get("equities") or []:
+        if isinstance(it, dict) and str(it.get("instrument") or "").lower() == "equity":
+            cur = _num(it.get("notionalTurnover"), 0.0)
+            prv = _num(it.get("prevNotionalTurnover"), 0.0)
+            if prv > 0:
+                out["eqRelValPct"] = round(((cur - prv) / prv) * 100.0, 1)
+            break
+    fo_vol, fo_prev_vol = 0.0, 0.0
+    for it in data.get("equityDerivatives") or []:
+        if not isinstance(it, dict):
+            continue
+        inst = str(it.get("instrument") or "").lower()
+        if inst == "index options":
+            cur_p = _num(it.get("premiumTurnover"), 0.0)
+            prv_p = _num(it.get("prevPremiumTurnover"), 0.0)
+            if prv_p > 0:
+                out["idxOptPremRelPct"] = round(((cur_p - prv_p) / prv_p) * 100.0, 1)
+        if inst in ("index futures", "stock futures", "index options", "stock options"):
+            fo_vol += _num(it.get("volume"), 0.0)
+            fo_prev_vol += _num(it.get("prevVolume"), 0.0)
+    if fo_prev_vol > 0:
+        out["foRelVolPct"] = round(((fo_vol - fo_prev_vol) / fo_prev_vol) * 100.0, 1)
+    return out
+
+
+def _parse_fovolt_csv(csv_text: str) -> dict[str, float]:
+    """Parse NSE FOVOLT CSV -> {SYMBOL: annualized RV%}."""
+    out: dict[str, float] = {}
+    lines = [ln for ln in csv_text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return out
+    reader = csv.reader(io.StringIO("\n".join(lines[1:])))
+    for row in reader:
+        if len(row) < 16:
+            continue
+        sym = row[1].strip().upper()
+        if not re.fullmatch(r"[A-Z0-9&-]+", sym):
+            continue
+        rv_dec = _num(row[15], 0.0)  # Applicable Annualised Volatility (N)
+        if rv_dec > 0:
+            out[sym] = round(rv_dec * 100.0 if rv_dec < 5.0 else rv_dec, 2)
+    return out
+
+
+def _parse_combineoi_csv(csv_text: str) -> dict[str, float]:
+    """Parse NSE combineoi CSV -> {SYMBOL: MWPL%}."""
+    out: dict[str, float] = {}
+    lines = [ln for ln in csv_text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return out
+    reader = csv.reader(io.StringIO("\n".join(lines)))
+    headers = [h.strip().lower() for h in next(reader, [])]
+    sym_i = next((i for i, h in enumerate(headers) if "nse symbol" in h), -1)
+    mwpl_i = next((i for i, h in enumerate(headers) if h == "mwpl"), -1)
+    fe_oi_i = next((i for i, h in enumerate(headers) if "future equivalent" in h), -1)
+    if sym_i < 0 or mwpl_i < 0 or fe_oi_i < 0:
+        return out
+    for row in reader:
+        if len(row) <= max(sym_i, mwpl_i, fe_oi_i):
+            continue
+        sym = row[sym_i].strip().upper()
+        mwpl = _num(row[mwpl_i], 0.0)
+        fe_oi = _num(row[fe_oi_i], 0.0)
+        if sym and mwpl > 0 and fe_oi >= 0:
+            out[sym] = round((fe_oi / mwpl) * 100.0, 1)
+    return out
+
+
 def _extract_live_inst_flow(
     raw_ld: dict | None,
     raw_mau: dict | None,
@@ -490,6 +614,7 @@ def _extract_live_inst_flow(
     raw_puts: dict | None,
     raw_turn: dict | None,
     symbol: str,
+    raw_turn_summary: dict | None = None,
 ) -> dict | None:
     """Summarize live intraday institutional footprints: Fund/FPI Block/Bulk net, active F&O turnover, calls vs puts value & ticket size."""
     block_buy_cr, block_sell_cr = 0.0, 0.0
@@ -554,7 +679,8 @@ def _extract_live_inst_flow(
             continue
         usym = str(u.get("symbol") or "").upper()
         f_cr = _num(u.get("futTurnover"), 0.0) / 1e7
-        o_cr = _num(u.get("optTurnover"), 0.0) / 1e7
+        # Use preTurnover (actual option premium turnover); optTurnover is notional strike value!
+        o_cr = _num(u.get("preTurnover"), 0.0) / 1e7
         t_cr = _num(u.get("totTurnover"), 0.0) / 1e7
         if usym == sym_up:
             sym_fut_cr, sym_opt_cr = round(f_cr, 1), round(o_cr, 1)
@@ -582,8 +708,6 @@ def _extract_live_inst_flow(
             if sym_up and rsym != sym_up:
                 continue
             v_cr = _num(r.get("totalTurnover") or r.get("value") or r.get("turnover"), 0.0) / 1e7
-            if v_cr <= 0:
-                v_cr = _num(r.get("premiumTurnover"), 0.0) / 100.0
             tot_cr += v_cr
             tot_lots += int(_num(r.get("numberOfContractsTraded"), 0))
             if v_cr > top_v:
@@ -597,15 +721,23 @@ def _extract_live_inst_flow(
     puts_cr, puts_lots, top_pe = _sum_opt_contracts(raw_puts)
 
     eq_avg_trade, fo_avg_trade = 0, 0
+    eq_otr, fo_otr = 0.0, 0.0
     for seg in ((raw_turn or {}).get("data") or {}).get("data") or []:
         if not isinstance(seg, dict):
             continue
         nm = str(seg.get("segment") or "").lower()
+        trds = _num(seg.get("totalTrade"), 0.0)
+        ords = _num(seg.get("noOfOrders"), 0.0)
         if nm == "equity":
             eq_avg_trade = int(_num(seg.get("averageTrade"), 0))
+            if trds > 0 and ords > 0:
+                eq_otr = round(ords / trds, 1)
         elif "derivatives" in nm:
             fo_avg_trade = int(_num(seg.get("averageTrade"), 0))
+            if trds > 0 and ords > 0:
+                fo_otr = round(ords / trds, 1)
 
+    rel = _extract_turnover_summary(raw_turn_summary)
     if not block_cnt and not top_underlyings and not calls_cr and not puts_cr and not eq_avg_trade:
         return None
     return {
@@ -631,6 +763,11 @@ def _extract_live_inst_flow(
         "topActivePe": top_pe,
         "eqAvgTrade": eq_avg_trade,
         "foAvgTrade": fo_avg_trade,
+        "eqOrdersToTrade": eq_otr,
+        "foOrdersToTrade": fo_otr,
+        "idxOptPremRelPct": rel["idxOptPremRelPct"],
+        "foRelVolPct": rel["foRelVolPct"],
+        "eqRelValPct": rel["eqRelValPct"],
     }
 
 
@@ -810,6 +947,11 @@ class NseCurlClient:
         self._mktlots_cache: dict[str, dict[str, int]] = {}
         self._mktlots_at = 0.0
         self._mktlots_ttl = 21600.0
+        self._daily_meta_cache: dict | None = None
+        self._daily_meta_at = 0.0
+        self._daily_meta_ttl = 3600.0
+        self._preopen_cache: tuple[str, dict] | None = None
+        self._preopen_fail_at = 0.0
 
     def _new_session(self):
         kwargs = {"impersonate": self.impersonate}
@@ -991,6 +1133,85 @@ class NseCurlClient:
                     pass
         out["inBan"] = symbol.upper() in (out.get("banList") or [])
         return out
+
+    def load_daily_meta(self, force_refresh: bool = False) -> dict:
+        """Fetch official FOVOLT (RV%) & combineoi (MWPL%) dynamically via /api/daily-reports?key=FO."""
+        if not force_refresh:
+            with self._cache_lock:
+                if self._daily_meta_cache is not None and (time.time() - self._daily_meta_at) < self._daily_meta_ttl:
+                    return self._daily_meta_cache
+                if DAILY_META_CACHE_FILE.exists():
+                    try:
+                        disk = json.loads(DAILY_META_CACHE_FILE.read_text(encoding="utf-8"))
+                        if (disk.get("rvMap") or disk.get("mwplMap")) and (time.time() - _num(disk.get("fetchedAtEpoch"), 0.0)) < 14400:
+                            self._daily_meta_cache = disk
+                            self._daily_meta_at = time.time()
+                            self._daily_meta_ttl = 3600.0
+                            return disk
+                    except Exception:
+                        pass
+
+        out: dict = {"fetchedAtEpoch": time.time(), "asOf": "", "rvMap": {}, "mwplMap": {}, "nearBan": []}
+        try:
+            dr = self.get_json("/api/daily-reports?key=FO", timeout=10.0, referer="https://www.nseindia.in/all-reports-derivatives")
+            items = (dr or {}).get("CurrentDay") or (dr or {}).get("PreviousDay") or []
+            fv = next((x for x in items if isinstance(x, dict) and x.get("fileKey") == "FO-VOLATILITY"), None)
+            if fv and fv.get("filePath") and fv.get("fileActlName"):
+                fv_url = f"{str(fv['filePath']).rstrip('/')}/{fv['fileActlName']}"
+                r = self.session.get(fv_url, headers={"Referer": "https://www.nseindia.in/all-reports-derivatives"}, timeout=12.0)
+                if r.status_code == 200:
+                    out["rvMap"] = _parse_fovolt_csv(r.text)
+                    out["asOf"] = str(fv.get("tradingDate") or "")
+            cb = next((x for x in items if isinstance(x, dict) and x.get("fileKey") == "FO-COMBINE-OI-EXCHANGE"), None)
+            if cb and cb.get("filePath") and cb.get("fileActlName"):
+                cb_url = f"{str(cb['filePath']).rstrip('/')}/{cb['fileActlName']}"
+                r = self.session.get(cb_url, headers={"Referer": "https://www.nseindia.in/all-reports-derivatives"}, timeout=12.0)
+                if r.status_code == 200:
+                    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+                        csv_nm = next((n for n in zf.namelist() if n.lower().endswith(".csv")), None)
+                        if csv_nm:
+                            mp = _parse_combineoi_csv(zf.read(csv_nm).decode("utf-8", errors="replace"))
+                            out["mwplMap"] = mp
+                            out["nearBan"] = [f"{s}:{p:.0f}%" for s, p in sorted(mp.items(), key=lambda kv: kv[1], reverse=True) if 80.0 <= p < 95.0][:6]
+        except Exception as err:
+            print(f"[WARN] daily-reports meta skipped: {err}")
+
+        had_any = bool(out["rvMap"] or out["mwplMap"])
+        with self._cache_lock:
+            self._daily_meta_cache = out
+            self._daily_meta_at = time.time()
+            self._daily_meta_ttl = 14400.0 if had_any else 180.0
+            if had_any:
+                try:
+                    _atomic_write_text(DAILY_META_CACHE_FILE, json.dumps(out))
+                except Exception:
+                    pass
+        return out
+
+    def load_preopen_fo(self) -> dict | None:
+        """Fetch 09:09 IST F&O pre-open equilibrium breadth once per IST day."""
+        today_s = now_ist().strftime("%Y-%m-%d")
+        with self._cache_lock:
+            if self._preopen_cache and self._preopen_cache[0] == today_s:
+                return dict(self._preopen_cache[1])
+            if (time.time() - self._preopen_fail_at) < 120.0:
+                return None
+        try:
+            raw_po = self.get_json(
+                "/api/market-data-pre-open?key=FO",
+                timeout=8.0,
+                referer="https://www.nseindia.in/market-data/pre-open-market-cm-and-emerge-market",
+            )
+            parsed = _extract_preopen_fo(raw_po)
+            if parsed:
+                with self._cache_lock:
+                    self._preopen_cache = (today_s, parsed)
+                return dict(parsed)
+        except Exception:
+            pass
+        with self._cache_lock:
+            self._preopen_fail_at = time.time()
+        return None
 
     def load_mktlots(self, force_refresh: bool = False) -> dict[str, dict[str, int]]:
         if not force_refresh:
@@ -1200,6 +1421,37 @@ class NseCurlClient:
         except Exception as err:
             print(f"[WARN] chart-databyindex skipped: {err}")
 
+        vix_metrics = None
+        try:
+            with self._cache_lock:
+                cached_vix = self._chart_cache.get("INDIA VIX")
+                if cached_vix and (time.time() - cached_vix[0]) < 90.0:
+                    vix_metrics = dict(cached_vix[1])
+            if vix_metrics is None:
+                raw_vix_ch = self.get_json(
+                    "/api/chart-databyindex-dynamic?index=INDIA%20VIX",
+                    timeout=8.0,
+                    referer="https://www.nseindia.in/",
+                )
+                vm = _extract_chart_metrics(raw_vix_ch)
+                del raw_vix_ch
+                if vm:
+                    with self._cache_lock:
+                        self._chart_cache["INDIA VIX"] = (time.time(), vm)
+                    vix_metrics = dict(vm)
+        except Exception as err:
+            print(f"[WARN] INDIA VIX chart skipped: {err}")
+
+        preopen_fo = self.load_preopen_fo()
+        daily_meta = self.load_daily_meta()
+        rv_pct = (daily_meta.get("rvMap") or {}).get(sym)
+        mwpl_pct = (daily_meta.get("mwplMap") or {}).get(sym)
+        mwpl_info = {
+            "asOf": str(daily_meta.get("asOf") or ""),
+            "symbolPct": mwpl_pct,
+            "nearBan": (daily_meta.get("nearBan") or [])[:5],
+        } if (mwpl_pct is not None or daily_meta.get("nearBan")) else None
+
         oi_spurts = None
         try:
             raw_sp_c = self.get_json(
@@ -1240,7 +1492,7 @@ class NseCurlClient:
                 if cached_inst and (time.time() - cached_inst[0]) < 60.0:
                     live_inst_flow = dict(cached_inst[1])
             if live_inst_flow is None:
-                raw_ld = raw_mau = raw_calls = raw_puts = raw_turn = None
+                raw_ld = raw_mau = raw_calls = raw_puts = raw_turn = raw_turn_sum = None
                 try:
                     raw_ld = self.get_json("/api/snapshot-capital-market-largedeal", timeout=6.0, referer="https://www.nseindia.in/market-data/large-deals")
                 except Exception:
@@ -1261,7 +1513,11 @@ class NseCurlClient:
                     raw_turn = self.get_json("/api/NextApi/apiClient?functionName=getMarketTurnover", timeout=6.0, referer="https://www.nseindia.in/")
                 except Exception:
                     pass
-                inst_parsed = _extract_live_inst_flow(raw_ld, raw_mau, raw_calls, raw_puts, raw_turn, sym)
+                try:
+                    raw_turn_sum = self.get_json("/api/NextApi/apiClient?functionName=getMarketTurnoverSummary", timeout=6.0, referer="https://www.nseindia.in/")
+                except Exception:
+                    pass
+                inst_parsed = _extract_live_inst_flow(raw_ld, raw_mau, raw_calls, raw_puts, raw_turn, sym, raw_turn_sum)
                 if inst_parsed:
                     with self._cache_lock:
                         self._inst_flow_cache[sym] = (time.time(), inst_parsed)
@@ -1361,6 +1617,10 @@ class NseCurlClient:
             "greekSummary": greek_summary,
             "constituents": constituents,
             "chartMetrics": chart_metrics,
+            "vixMetrics": vix_metrics,
+            "preOpenFo": preopen_fo,
+            "rvPct": rv_pct,
+            "mwpl": mwpl_info,
             "oiSpurts": oi_spurts,
             "giftNifty": gift_nifty,
             "smartMoney": smart_money,
@@ -1658,13 +1918,17 @@ def main():
         sm = b.get("smartMoney") or {}
         sp = b.get("oiSpurts") or {}
         li = b.get("liveInstFlow") or {}
+        vm = b.get("vixMetrics") or {}
+        po = b.get("preOpenFo") or {}
+        mw = b.get("mwpl") or {}
         print(
             f"[SMOKE-TEST OK] Symbol={b['symbol']} Expiry={b['expiry']} Spot={oc['records']['underlyingValue']} "
             f"Rows={len(oc['filtered']['data'])} Scans={len(b['scanSummaries'])} Holidays={len(hols)} "
-            f"| Greeks={len(b.get('greekLookup') or {})} (IV-VWAP={gs.get('ivVsVwap')}) "
+            f"| Greeks={len(b.get('greekLookup') or {})} (IV-VWAP={gs.get('ivVsVwap')}, Volga={gs.get('avgVolga')}) "
             f"| Const={cs.get('advances')}/{cs.get('declines')} FFMC-Up={cs.get('ffmcUpPct')}% "
-            f"| ChartER15={cm.get('er15m')} ORB={cm.get('orb15Low')}-{cm.get('orb15High')} "
-            f"| Spurts={len(sp.get('strikeTags') or {})} FII-Cash={sm.get('fiiCashNet')} InstBlk={li.get('blockNetCr')}Cr ActOpt={li.get('callsValCr')}/{li.get('putsValCr')}Cr"
+            f"| ChartER15={cm.get('er15m')} ORB={cm.get('orb15Low')}-{cm.get('orb15High')} VIX5m={vm.get('dSpot5m')} "
+            f"| PreOpen={po.get('advances')}/{po.get('declines')}(BS={po.get('buySellRatio')}) RV={b.get('rvPct')}% NearBan={len(mw.get('nearBan') or [])} "
+            f"| Spurts={len(sp.get('strikeTags') or {})} FII-Cash={sm.get('fiiCashNet')} InstBlk={li.get('blockNetCr')}Cr SymOpt={li.get('symOptCr')}Cr O/T={li.get('foOrdersToTrade')}x RelOpt={li.get('idxOptPremRelPct')}%"
         )
         return
 

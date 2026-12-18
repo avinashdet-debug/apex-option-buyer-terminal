@@ -1813,10 +1813,14 @@ function processIncomingSnapshot_(payload, sourceLabel) {
   // Market status & GIFT Nifty
   const mktInfo = extractMarketStatus_(payload.marketStatus, payload.giftNifty);
 
-  // Deep NSE v14 telemetry (Exchange IV-VWAP/Vanna/Charm, 1s Chart ORB/ER, OI Spurts, Smart Money FII/Pro/Ban)
+  // Deep NSE v14+v28 telemetry (Exchange IV-VWAP/Vanna/Charm/Volga/Zomma, 1s Chart ORB/ER, VIX 5m, PreOpen F&O, RV%/MWPL%, OI Spurts, Smart Money)
   const greekLookup = payload.greekLookup || {};
   const greekSummary = payload.greekSummary || null;
   const chartMetrics = payload.chartMetrics || null;
+  const vixMetrics = payload.vixMetrics || null;
+  const preOpenFo = payload.preOpenFo || null;
+  const rvPct = payload.rvPct != null ? Number(payload.rvPct) : null;
+  const mwpl = payload.mwpl && typeof payload.mwpl === 'object' ? payload.mwpl : null;
   const oiSpurts = payload.oiSpurts || null;
   const smartMoney = extractSmartMoney_(payload.smartMoney);
   const liveInstFlow = payload.liveInstFlow && typeof payload.liveInstFlow === 'object' ? payload.liveInstFlow : null;
@@ -2068,6 +2072,8 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     chop: chop,
     greekSummary: greekSummary,
     chartMetrics: chartMetrics,
+    vixMetrics: vixMetrics,
+    rvPct: rvPct,
     oiSpurts: oiSpurts,
     smartMoney: smartMoney,
     liveInstFlow: liveInstFlow,
@@ -2185,6 +2191,10 @@ function processIncomingSnapshot_(payload, sourceLabel) {
     chop: chop,
     greekSummary: greekSummary,
     chartMetrics: chartMetrics,
+    vixMetrics: vixMetrics,
+    preOpenFo: preOpenFo,
+    rvPct: rvPct,
+    mwpl: mwpl,
     oiSpurts: oiSpurts,
     smartMoney: smartMoney,
     liveInstFlow: liveInstFlow,
@@ -2683,16 +2693,18 @@ function computeConvictionEngine_(m) {
   const p4Ce = clamp_(Math.round(50 + gexBoost + clamp_(callDistPct * 15, -15, 20) + (m.spot > m.maxPain ? 6 : -4) + (m.wallShiftBias || 0) + vannaBias), 0, 100);
   const p4Pe = clamp_(Math.round(50 + gexBoost + clamp_(putDistPct * 15, -15, 20) + (m.spot < m.maxPain ? 6 : -4) - (m.wallShiftBias || 0) - vannaBias), 0, 100);
 
-  // Pillar 5 (15%): IV Skew, IV-VWAP Regime, spotScale Straddle Expansion, Γ/|Θ| & Dynamic PCR Slope
+  // Pillar 5 (15%): IV Skew, IV-VWAP Regime, VIX 5m Velocity, spotScale Straddle Expansion, Γ/|Θ| & Dynamic PCR Slope
   const ivSkew = m.atmPeIv - m.atmCeIv;
   const stradBoost = m.dStraddle5m > 0.5 * spotScale ? 9 : m.dStraddle5m < -2.0 * spotScale ? -9 : 0;
   const ivVsVwap = m.greekSummary && m.greekSummary.ivVsVwap != null ? Number(m.greekSummary.ivVsVwap) : 0;
   const ivVwapBoost = ivVsVwap >= 0.25 && (m.dStraddle5m || 0) >= 0 ? 4 : ivVsVwap <= -0.35 && (m.dStraddle5m || 0) <= 0 ? -4 : 0;
+  const vix5m = m.vixMetrics && m.vixMetrics.dSpot5m != null ? Number(m.vixMetrics.dSpot5m) : 0;
+  const vix5mBoost = vix5m >= 0.15 ? 3 : vix5m <= -0.15 ? -3 : 0;
   const pcrSlope = (m.dPcr5m || 0) * 0.65 + (m.dPcr15m || 0) * 0.35;
   const pcrSlopeCe = clamp_(pcrSlope * 220, -10, 10);
   const pcrStaticCe = m.pcrOi > 1.10 ? 4 : m.pcrOi < 0.85 ? -4 : 0;
-  const p5Ce = clamp_(Math.round(44 + Math.min(ceMaxGt * 3.0, 20) + stradBoost + ivVwapBoost + pcrSlopeCe + pcrStaticCe), 0, 100);
-  const p5Pe = clamp_(Math.round(44 + Math.min(peMaxGt * 3.0, 20) + stradBoost + ivVwapBoost - pcrSlopeCe - pcrStaticCe + (ivSkew > 4 ? 5 : 0)), 0, 100);
+  const p5Ce = clamp_(Math.round(44 + Math.min(ceMaxGt * 3.0, 20) + stradBoost + ivVwapBoost + vix5mBoost + pcrSlopeCe + pcrStaticCe), 0, 100);
+  const p5Pe = clamp_(Math.round(44 + Math.min(peMaxGt * 3.0, 20) + stradBoost + ivVwapBoost + vix5mBoost - pcrSlopeCe - pcrStaticCe + (ivSkew > 4 ? 5 : 0)), 0, 100);
 
   // Pillar 6 (10%): Constituent FFMC Breadth + Weighted Chg% + FII Fut/Opt/Cash Flow + VIX
   const adv = m.breadth.advances || 0;
@@ -2714,6 +2726,8 @@ function computeConvictionEngine_(m) {
   const spurtNote = m.oiSpurts && m.oiSpurts.highlights && m.oiSpurts.highlights.length ? ' | Spurts: ' + m.oiSpurts.highlights.slice(0, 3).join(',') : '';
   const vannaNote = m.greekSummary && m.greekSummary.netVanna ? ' | Vanna: ' + fmtSigned_(m.greekSummary.netVanna, 4) : '';
   const ivVwapNote = m.greekSummary && m.greekSummary.atmCeIvVwap ? ' | IV-VWAP: ' + fmtSigned_(ivVsVwap, 2) + '%' : '';
+  const vix5mNote = m.vixMetrics && m.vixMetrics.dSpot5m != null ? ' | VIX5m Δ: ' + fmtSigned_(vix5m, 2) : '';
+  const rvNote = m.rvPct != null && m.rvPct > 0 ? ' | RV: ' + Number(m.rvPct).toFixed(1) + '%' : '';
   const ffmcNote = m.breadth.ffmcUpPct != null ? ' (' + Math.round(m.breadth.ffmcUpPct) + '%wt)' : '';
   const fiiNote = m.smartMoney && m.smartMoney.partDate ? ' | FII(EOD ' + m.smartMoney.partDate + '): ' + fmtLakh_(m.smartMoney.fiiFutIdxNet) : '';
   const adjNote = m.liveDecoder && m.liveDecoder.regime ? ' | Adj: ' + m.liveDecoder.regime : '';
@@ -2723,7 +2737,7 @@ function computeConvictionEngine_(m) {
     { name: '2. 30s Velocity & Spot/Fut Momentum', weight: '20%', ce: p2Ce, pe: p2Pe, note: '5m Δ: ' + fmtSigned_(m.dSpot5m || 0, 1) + ' | Fut Range: ' + Math.round(m.futObj.dayRangePos || 50) + '%' + orbStatus },
     { name: '3. Orderbook Imbalance & Vol Burst', weight: '15%', ce: p3Ce, pe: p3Pe, note: 'CE Bid/Ask: ' + ceImb.toFixed(2) + 'x | PE Bid/Ask: ' + peImb.toFixed(2) + 'x' + effNote },
     { name: '4. Dealer GEX & OI Wall Clearance', weight: '15%', ce: p4Ce, pe: p4Pe, note: 'GEX: ' + m.totalNetGex.toFixed(1) + 'Cr | Call ' + m.callWall.strike + ' | Put ' + m.putWall.strike + vannaNote + (m.wallAlert ? ' | ' + m.wallAlert : '') },
-    { name: '5. IV Skew & Gamma/Theta Efficiency', weight: '15%', ce: p5Ce, pe: p5Pe, note: 'Best Γ/|Θ| CE: ' + ceMaxGt.toFixed(1) + ' vs PE: ' + peMaxGt.toFixed(1) + ivVwapNote },
+    { name: '5. IV Skew & Gamma/Theta Efficiency', weight: '15%', ce: p5Ce, pe: p5Pe, note: 'Best Γ/|Θ| CE: ' + ceMaxGt.toFixed(1) + ' vs PE: ' + peMaxGt.toFixed(1) + ivVwapNote + vix5mNote + rvNote },
     { name: '6. Market Breadth & Multi-Index Cue', weight: '10%', ce: p6Ce, pe: p6Pe, note: (m.breadth.indexName || 'MKT') + ' A/D: ' + adv + '/' + dec + ffmcNote + ' | VIX: ' + m.vix.last.toFixed(2) + fiiNote },
   ];
 
@@ -3461,10 +3475,23 @@ function renderTerminalSheet_(ctx) {
       const actStr = (ctx.liveInstFlow.callsValCr || ctx.liveInstFlow.putsValCr)
         ? 'ActOpt CE/PE: ' + (ctx.liveInstFlow.callsValCr || 0) + '/' + (ctx.liveInstFlow.putsValCr || 0) + 'Cr'
         : (ctx.liveInstFlow.topActiveCe || ctx.liveInstFlow.topActivePe ? 'ActCE/PE: ' + (ctx.liveInstFlow.topActiveCe || '--') + ' / ' + (ctx.liveInstFlow.topActivePe || '--') : '');
-      if (blkStr || actStr) parts.push([blkStr, actStr].filter(Boolean).join(' | '));
+      const otrStr = ctx.liveInstFlow.foOrdersToTrade ? 'O/T: ' + ctx.liveInstFlow.foOrdersToTrade + 'x' : '';
+      const relStr = ctx.liveInstFlow.idxOptPremRelPct ? 'RelOpt: ' + fmtSigned_(ctx.liveInstFlow.idxOptPremRelPct, 1) + '%' : '';
+      if (blkStr || actStr || otrStr || relStr) parts.push([blkStr, actStr, otrStr, relStr].filter(Boolean).join(' | '));
     }
-    if (ctx.greekSummary && ctx.greekSummary.atmCeIvVwap) {
-      parts.push('IV vs VWAP: ' + fmtSigned_(ctx.greekSummary.ivVsVwap || 0, 2) + '% (Vanna ' + fmtSigned_(ctx.greekSummary.netVanna || 0, 4) + ')');
+    if (ctx.greekSummary && (ctx.greekSummary.atmCeIvVwap || ctx.greekSummary.avgVolga || ctx.greekSummary.netCharm)) {
+      const gSub = [];
+      if (ctx.greekSummary.atmCeIvVwap) gSub.push('IV-VWAP ' + fmtSigned_(ctx.greekSummary.ivVsVwap || 0, 2) + '%');
+      gSub.push('Vanna ' + fmtSigned_(ctx.greekSummary.netVanna || 0, 4));
+      if (ctx.greekSummary.netCharm) gSub.push('Charm ' + fmtSigned_(ctx.greekSummary.netCharm, 4));
+      if (ctx.greekSummary.avgVolga) gSub.push('Volga ' + fmtSigned_(ctx.greekSummary.avgVolga, 4));
+      parts.push(gSub.join(' '));
+    }
+    if (ctx.rvPct != null && ctx.rvPct > 0) {
+      parts.push('RV: ' + Number(ctx.rvPct).toFixed(1) + '%');
+    }
+    if (ctx.preOpenFo && (ctx.preOpenFo.advances || ctx.preOpenFo.declines)) {
+      parts.push('PreOpen F&O: ' + ctx.preOpenFo.advances + '/' + ctx.preOpenFo.declines + ' (B/S ' + (ctx.preOpenFo.buySellRatio || 1) + ')');
     }
     if (ctx.chartMetrics && ctx.chartMetrics.orbReady) {
       parts.push('ORB-15m: ' + ctx.chartMetrics.orb15Low + '–' + ctx.chartMetrics.orb15High + ' (ER ' + (ctx.chop ? ctx.chop.er15m.toFixed(2) : '--') + ')');
@@ -3675,21 +3702,24 @@ function renderRadarSheet_(ctx) {
           ]
     );
     const dr = (ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.topDrivers) || [];
+    const bInfo = (ctx.indicesInfo && ctx.indicesInfo.breadth) || {};
+    const allNseStr = (bInfo.allNseAdv || bInfo.allNseDec) ? ' | All-NSE: ' + (bInfo.allNseAdv || 0) + '/' + (bInfo.allNseDec || 0) : '';
     smRows.push([
-      'Constituents (' + ((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.indexName) || 'NIFTY 50') + ')', '',
-      'A/D: ' + ((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.advances) || 0) + '/' + ((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.declines) || 0) + ' (' + Math.round((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.ffmcUpPct) || 50) + '%↑)', '',
-      'FFMC WtChg: ' + fmtSigned_((ctx.indicesInfo && ctx.indicesInfo.breadth && ctx.indicesInfo.breadth.ffmcWeightedChgPct) || 0, 2) + '%', '',
+      'Constituents (' + (bInfo.indexName || 'NIFTY 50') + ')', '',
+      'A/D: ' + (bInfo.advances || 0) + '/' + (bInfo.declines || 0) + ' (' + Math.round(bInfo.ffmcUpPct || 50) + '%↑)', '',
+      'FFMC WtChg: ' + fmtSigned_(bInfo.ffmcWeightedChgPct || 0, 2) + '%', '',
       dr[0] ? dr[0].sym + ' ' + fmtSigned_(dr[0].pChg, 1) + '% (' + dr[0].wtPct + '%)' : 'Top Driver: --', '',
-      dr.length > 1 ? 'Drivers: ' + dr.slice(1, 5).map((d) => d.sym + ' ' + fmtSigned_(d.pChg, 1) + '% (' + d.wtPct + '%)').join(' | ') : 'Waiting for constituent FFMC breadth...', '', '', '',
+      (dr.length > 1 ? 'Drivers: ' + dr.slice(1, 5).map((d) => d.sym + ' ' + fmtSigned_(d.pChg, 1) + '% (' + d.wtPct + '%)').join(' | ') : 'Waiting for constituent FFMC breadth...') + allNseStr, '', '', '',
     ]);
     if (ctx.oiSpurts) {
       const q = ctx.oiSpurts.quadCounts || {};
+      const mwStr = ctx.mwpl ? ((ctx.mwpl.symbolPct != null ? ' | MWPL: ' + ctx.mwpl.symbolPct + '%' : '') + ((ctx.mwpl.nearBan || []).length ? ' | NearBan: ' + ctx.mwpl.nearBan.slice(0, 3).join(',') : '')) : '';
       smRows.push([
         'NSE OI Spurts (LIVE ' + (ctx.oiSpurts.ts || '--') + ')', '',
         'RR(Long): ' + (q.RR || 0) + ' | SR(Cov): ' + (q.SR || 0), '',
         'RS(Short): ' + (q.RS || 0) + ' | SS(Unw): ' + (q.SS || 0), '',
         'CE/PE Flow: ' + (ctx.oiSpurts.ceFlowCount || 0) + ' / ' + (ctx.oiSpurts.peFlowCount || 0), '',
-        ctx.symbol + ' Highlights: ' + ((ctx.oiSpurts.highlights || []).join(', ') || 'None in top-100') + (sm && sm.banList && sm.banList.length ? ' | F&O Ban: ' + sm.banList.join(', ') : ''), '', '', '',
+        ctx.symbol + ' Highlights: ' + ((ctx.oiSpurts.highlights || []).join(', ') || 'None in top-100') + mwStr + (sm && sm.banList && sm.banList.length ? ' | F&O Ban: ' + sm.banList.join(', ') : ''), '', '', '',
       ]);
     } else {
       smRows.push([
@@ -3697,14 +3727,24 @@ function renderRadarSheet_(ctx) {
       ]);
     }
     const li = ctx.liveInstFlow || {};
+    const po = ctx.preOpenFo || null;
+    const gs = ctx.greekSummary || null;
+    const liNotes = [];
+    if (li.topBlock) liNotes.push('Top Block: ' + li.topBlock);
+    if (li.symFutCr || li.symOptCr) liNotes.push(ctx.symbol + ' Fut/Opt: ' + (li.symFutCr || 0) + '/' + (li.symOptCr || 0) + 'Cr');
+    if (li.foOrdersToTrade) liNotes.push('O/T: ' + li.foOrdersToTrade + 'x');
+    if (li.idxOptPremRelPct) liNotes.push('IdxOpt vs D-1: ' + fmtSigned_(li.idxOptPremRelPct, 1) + '%');
+    if (li.foAvgTrade) liNotes.push('F&O AvgTrd: Rs ' + li.foAvgTrade);
+    if (ctx.rvPct != null && ctx.rvPct > 0) liNotes.push('RV: ' + Number(ctx.rvPct).toFixed(1) + '%');
+    if (po && (po.advances || po.declines)) liNotes.push('PreOpen F&O: ' + po.advances + '/' + po.declines + ' B/S ' + (po.buySellRatio || 1));
+    if (gs && (gs.netCharm || gs.avgVolga || gs.avgZomma)) liNotes.push('Chm/Vlg/Zma: ' + fmtSigned_(gs.netCharm || 0, 3) + '/' + fmtSigned_(gs.avgVolga || 0, 3) + '/' + fmtSigned_(gs.avgZomma || 0, 4));
+    if ((li.topUnderlyings || []).length) liNotes.push('Top F&O: ' + li.topUnderlyings.slice(0, 3).join(', '));
     smRows.push([
       'Live Inst Flow (' + (li.asOnDate || (sm && sm.volAsOf) || '--') + ')', '',
       'InstBlk Net: ' + fmtSigned_(li.blockNetCr || 0, 1) + ' Cr', '',
       'BlkGross: ' + (li.blockGrossCr || 0) + 'Cr | Stk: ' + fmtLakh_(sm ? sm.fiiFutStkNet : 0), '',
       'ActOpt CE/PE: ' + (li.callsValCr || 0) + '/' + (li.putsValCr || 0) + 'Cr', '',
-      ((li.topBlock ? 'Top Block: ' + li.topBlock + ' | ' : '') +
-        (li.foAvgTrade ? 'F&O AvgTrd: Rs ' + li.foAvgTrade + ' | ' : '') +
-        ((li.topUnderlyings || []).length ? 'Top F&O: ' + li.topUnderlyings.join(', ') : 'Active F&O option turnover & institutional block flow.')), '', '', '',
+      liNotes.length ? liNotes.join(' | ') : 'Active F&O option turnover & institutional block flow.', '', '', '',
     ]);
     const ld = ctx.liveDecoder || { window: '5m', regime: 'WARMING UP', ceTag: 'FLAT', peTag: 'FLAT', oiEfficiencyPct: 0, flowQuality: 'WARMING UP', sweep: 'BALANCED', summary: 'Waiting for 30s/5m strike deltas...' };
     smRows.push([
@@ -3910,19 +3950,29 @@ function extractFutures_(futPayload, spot, symbol, lotOverride, props, explicitL
 function extractIndicesInfo_(allIndices, constituents) {
   const res = {
     vix: { last: 15, variation: 0, percentChange: 0 },
-    breadth: { advances: 0, declines: 0, unchanged: 0, ffmcUpPct: null, ffmcWeightedChgPct: 0, topDrivers: [], indexName: 'ALL NSE' },
+    breadth: { advances: 0, declines: 0, unchanged: 0, allNseAdv: 0, allNseDec: 0, allNseUnch: 0, ffmcUpPct: null, ffmcWeightedChgPct: 0, topDrivers: [], indexName: 'ALL NSE' },
     keyIndices: [],
   };
+  let allNseAdv = 0, allNseDec = 0, allNseUnch = 0;
   if (allIndices && Array.isArray(allIndices.data)) {
-    res.breadth.advances = Number(allIndices.advances) || 0;
-    res.breadth.declines = Number(allIndices.declines) || 0;
-    res.breadth.unchanged = Number(allIndices.unchanged) || 0;
+    allNseAdv = Number(allIndices.advances) || 0;
+    allNseDec = Number(allIndices.declines) || 0;
+    allNseUnch = Number(allIndices.unchanged) || 0;
+    res.breadth.advances = allNseAdv;
+    res.breadth.declines = allNseDec;
+    res.breadth.unchanged = allNseUnch;
+    res.breadth.allNseAdv = allNseAdv;
+    res.breadth.allNseDec = allNseDec;
+    res.breadth.allNseUnch = allNseUnch;
   }
   if (constituents && (constituents.advances != null || constituents.declines != null)) {
     res.breadth = {
       advances: Number(constituents.advances) || 0,
       declines: Number(constituents.declines) || 0,
       unchanged: Number(constituents.unchanged) || 0,
+      allNseAdv: allNseAdv,
+      allNseDec: allNseDec,
+      allNseUnch: allNseUnch,
       ffmcUpPct: constituents.ffmcUpPct != null ? Number(constituents.ffmcUpPct) : null,
       ffmcWeightedChgPct: Number(constituents.ffmcWeightedChgPct) || 0,
       topDrivers: constituents.topDrivers || [],
@@ -4245,7 +4295,11 @@ function buildUiStateSummary_(ctx) {
     isMarketOpen: isMarketOpenStatus_(ctx.mktInfo.marketStatus),
     giftNifty: ctx.mktInfo.giftNifty || '--',
     ivVsVwap: ctx.greekSummary ? ctx.greekSummary.ivVsVwap : null,
+    rvPct: ctx.rvPct != null ? ctx.rvPct : null,
+    vix5m: ctx.vixMetrics && ctx.vixMetrics.dSpot5m != null ? ctx.vixMetrics.dSpot5m : null,
     ffmcUpPct: ctx.indicesInfo.breadth.ffmcUpPct,
+    allNseAdv: ctx.indicesInfo.breadth.allNseAdv || 0,
+    allNseDec: ctx.indicesInfo.breadth.allNseDec || 0,
     smartBias: ctx.smartMoney ? ctx.smartMoney.smartBias : 'NEUTRAL',
     smartDate: ctx.smartMoney ? (ctx.smartMoney.partDate || ctx.smartMoney.cashDate || '') : '',
     fiiFutIdxNet: ctx.smartMoney ? ctx.smartMoney.fiiFutIdxNet : 0,
@@ -4254,6 +4308,8 @@ function buildUiStateSummary_(ctx) {
     blockNetCr: ctx.liveInstFlow ? ctx.liveInstFlow.blockNetCr : 0,
     callsValCr: ctx.liveInstFlow ? ctx.liveInstFlow.callsValCr : 0,
     putsValCr: ctx.liveInstFlow ? ctx.liveInstFlow.putsValCr : 0,
+    foOrdersToTrade: ctx.liveInstFlow ? (ctx.liveInstFlow.foOrdersToTrade || 0) : 0,
+    idxOptPremRelPct: ctx.liveInstFlow ? (ctx.liveInstFlow.idxOptPremRelPct || 0) : 0,
     liveDecoder: ctx.liveDecoder ? {
       window: ctx.liveDecoder.window,
       regime: ctx.liveDecoder.regime,
