@@ -2980,16 +2980,24 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     const pnlPct = openPos.entryAsk > 0 ? ((currBid - openPos.entryAsk) / openPos.entryAsk) * 100 : 0;
     const peakPct = openPos.entryAsk > 0 ? ((openPos.peakBid - openPos.entryAsk) / openPos.entryAsk) * 100 : 0;
 
-    // 2-Stage Ratchet SL:
-    // Stage 1: +10% peak => Trap-Fail Breakeven Guard (-2% max scratch)
-    // Stage 2: +18% (TTE<=180m) / +22% => Lock >= +3% profit floor & trail 12%/15% below peak
+    // v27 DTE-aware 3-Stage Green-Profit-Lock Ratchet:
+    // Stage 1: +7% (>2 DTE) / +8% (<=2 DTE) => True breakeven lock (+0.5% to absorb 30s slippage)
+    // Stage 2: +11% (>2 DTE) / +12% (<=2 DTE) => Lock >= +5% profit floor & trail 12% below peak
+    // Stage 3: +22% (>180m) / +18% (<=180m) => Lock >= +10% profit floor & trail 12%/15% below peak
+    const shortDte = (state.tteDays || 0) <= 2;
+    const beArmPct = shortDte ? 8 : 7;
+    const midArmPct = shortDte ? 12 : 11;
     const armPct = state.tteMinutes <= 180 ? 18 : 22;
     const trailMult = state.tteMinutes <= 180 ? 0.88 : 0.85;
-    if (peakPct >= 10) {
-      openPos.ratchetSl = Math.max(openPos.ratchetSl || 0, Number((openPos.entryAsk * 0.98).toFixed(2)));
+    if (peakPct >= beArmPct) {
+      openPos.ratchetSl = Math.max(openPos.ratchetSl || 0, Number((openPos.entryAsk * 1.005).toFixed(2)));
+    }
+    if (peakPct >= midArmPct) {
+      const midTrail = Math.max(openPos.entryAsk * 1.05, openPos.peakBid * 0.88);
+      openPos.ratchetSl = Math.max(openPos.ratchetSl || 0, Number(midTrail.toFixed(2)));
     }
     if (peakPct >= armPct) {
-      const trailVal = Math.max(openPos.entryAsk * 1.03, openPos.peakBid * trailMult);
+      const trailVal = Math.max(openPos.entryAsk * 1.10, openPos.peakBid * trailMult);
       openPos.ratchetSl = Math.max(openPos.ratchetSl || 0, Number(trailVal.toFixed(2)));
     }
 
@@ -3011,6 +3019,8 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     } else if (validQuote && holdMins >= 5 && peakPct < 4 && pnlPct <= -9) {
       exitReason = 'THESIS STALLED (' + pnlPct.toFixed(1) + '% in ' + Math.round(holdMins) + 'm)';
     } else if (validQuote && holdMins >= 12 && peakPct < 5 && pnlPct <= -5) {
+      exitReason = 'THESIS STALLED (' + pnlPct.toFixed(1) + '% in ' + Math.round(holdMins) + 'm)';
+    } else if (validQuote && holdMins >= 20 && pnlPct <= -3 && sideScore < oppScore + 10) {
       exitReason = 'THESIS STALLED (' + pnlPct.toFixed(1) + '% in ' + Math.round(holdMins) + 'm)';
     } else if (validQuote && pnlPct <= -14 && (sideScore < 60 || spotAgainst5m)) {
       exitReason = 'THESIS INVALIDATED (' + pnlPct.toFixed(1) + '%)';
