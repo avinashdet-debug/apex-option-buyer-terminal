@@ -861,7 +861,7 @@ function buildRadarSheet_(sh) {
     .setFontWeight('bold')
     .setFontSize(9);
 
-  // Section C: Fixed 21-Row Chart Data Matrix (rows 30-51) for TERMINAL native charts
+  // Section C: Fixed 21-Row Chart Data Matrix (rows 30-51) + Institutional GEX Ladder (H30:L51)
   sh.getRange('A29:G29')
     .merge()
     .setValue('C. FIXED CHART DATA MIRROR (ATM ± 10 STRIKES — POWERS TERMINAL CHARTS)')
@@ -870,8 +870,16 @@ function buildRadarSheet_(sh) {
     .setFontWeight('bold')
     .setFontSize(9);
 
-  sh.getRange('A30:G30')
-    .setValues([['Strike', 'CE OI', 'PE OI', 'CE ChgOI', 'PE ChgOI', 'Net GEX (Cr)', 'Straddle LTP']])
+  sh.getRange('H29:L29')
+    .merge()
+    .setValue('SPOTGAMMA LADDER: HIGH → LOW (RED = SHORT Γ | GREEN = LONG Γ | GOLD = ATM)')
+    .setBackground('#0f172a')
+    .setFontColor('#38bdf8')
+    .setFontWeight('bold')
+    .setFontSize(8);
+
+  sh.getRange('A30:L30')
+    .setValues([['Strike', 'CE OI', 'PE OI', 'CE ChgOI', 'PE ChgOI', 'Net GEX (Cr)', 'Straddle LTP', 'GEX Label', 'Short Γ (-)', 'Long Γ (+)', '★ ATM Spot', 'Cum. GEX']])
     .setBackground('#1e293b')
     .setFontColor('#ffffff')
     .setFontWeight('bold')
@@ -880,9 +888,9 @@ function buildRadarSheet_(sh) {
   // Seed 21 empty numeric rows so chart series bind immediately
   const seedRows = [];
   for (let i = 0; i < 21; i++) {
-    seedRows.push([0, 0, 0, 0, 0, 0, 0]);
+    seedRows.push([0, 0, 0, 0, 0, 0, 0, '', '', '', '', 0]);
   }
-  sh.getRange(31, 1, 21, 7).setValues(seedRows);
+  sh.getRange(31, 1, 21, 12).setValues(seedRows);
 
   try { sh.setRowHeight(2, 28); } catch (e) {}
   RADAR_COL_WIDTHS.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
@@ -1136,51 +1144,184 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   sh.setFrozenRows(3);
 }
 
-function rebuildTerminalCharts_(sh, radarSh, tapeSh) {
+function buildGexLadderMatrix_(ascStrikeGex, meta) {
+  // ascStrikeGex: [{ strike, gex }] ascending by strike (ATM +- 10)
+  // Returns { rows (21 x 5, DESCENDING high->low strike for trader price-ladder), subtitle }
+  const valid = (ascStrikeGex || []).filter((x) => x && Number(x.strike) > 0);
+  const spot = meta && Number(meta.spot) > 0 ? Number(meta.spot) : 0;
+  let atmStrike = meta && Number(meta.atmStrike) > 0 ? Number(meta.atmStrike) : 0;
+  if (!atmStrike && spot > 0 && valid.length) {
+    let bestD = Infinity;
+    valid.forEach((x) => {
+      const d = Math.abs(x.strike - spot);
+      if (d < bestD) { bestD = d; atmStrike = x.strike; }
+    });
+  }
+  let cwStrike = meta && Number(meta.callWall) > 0 ? Number(meta.callWall) : 0;
+  let pwStrike = meta && Number(meta.putWall) > 0 ? Number(meta.putWall) : 0;
+  if (!cwStrike && valid.length) {
+    let maxG = 0;
+    valid.forEach((x) => { if (x.gex > maxG) { maxG = x.gex; cwStrike = x.strike; } });
+  }
+  if (!pwStrike && valid.length) {
+    let minG = 0;
+    valid.forEach((x) => { if (x.gex < minG) { minG = x.gex; pwStrike = x.strike; } });
+  }
+  let flipStrike = meta && Number(meta.gammaFlip) > 0 ? Number(meta.gammaFlip) : 0;
+  let flipNearest = 0;
+  if (valid.length) {
+    if (flipStrike > 0) {
+      let bestFd = Infinity;
+      valid.forEach((x) => {
+        const d = Math.abs(x.strike - flipStrike);
+        if (d < bestFd) { bestFd = d; flipNearest = x.strike; }
+      });
+    } else {
+      for (let i = 1; i < valid.length; i++) {
+        const a = valid[i - 1], b = valid[i];
+        if ((a.gex <= 0 && b.gex >= 0) || (a.gex >= 0 && b.gex <= 0)) {
+          flipNearest = Math.abs(a.gex) <= Math.abs(b.gex) ? a.strike : b.strike;
+          if (!flipStrike) flipStrike = flipNearest;
+          break;
+        }
+      }
+    }
+  }
+  let netTotal = meta && meta.totalNetGex != null && !isNaN(Number(meta.totalNetGex))
+    ? Number(meta.totalNetGex)
+    : valid.reduce((s, x) => s + (Number(x.gex) || 0), 0);
+
+  // Build running cumulative GEX ascending, then reverse to DESCENDING (ceiling on top, floor on bottom)
+  let cum = 0;
+  const enrichedAsc = valid.map((x) => {
+    cum += Number(x.gex) || 0;
+    return { strike: Number(x.strike), gex: Number(Number(x.gex).toFixed(2)), cum: Number(cum.toFixed(2)) };
+  });
+  const desc = enrichedAsc.slice().reverse();
+  const rows = [];
+  for (let i = 0; i < 21; i++) {
+    const it = desc[i];
+    if (!it) {
+      rows.push(['', '', '', '', '']);
+      continue;
+    }
+    const isAtm = atmStrike > 0 && it.strike === atmStrike;
+    const isFlip = flipNearest > 0 && it.strike === flipNearest;
+    const isCw = cwStrike > 0 && it.strike === cwStrike;
+    const isPw = pwStrike > 0 && it.strike === pwStrike;
+    const tags = [];
+    if (isAtm) tags.push('★ATM');
+    if (isFlip && !isAtm) tags.push('⚡FLIP');
+    if (isCw) tags.push('[CW]');
+    if (isPw) tags.push('[PW]');
+    const label = String(it.strike) + (tags.length ? ' ' + tags.join(' ') : '');
+    const shortVal = !isAtm && it.gex < 0 ? it.gex : '';
+    const longVal = !isAtm && it.gex > 0 ? it.gex : '';
+    const atmVal = isAtm ? it.gex : '';
+    rows.push([label, shortVal, longVal, atmVal, it.cum]);
+  }
+
+  const regimeTag = netTotal < 0 ? 'SHORT Γ (TREND)' : 'LONG Γ (PIN)';
+  const parts = [];
+  if (spot > 0) parts.push('Spot ' + Math.round(spot));
+  if (flipStrike > 0) parts.push('Flip ' + Math.round(flipStrike));
+  parts.push('Net ' + (netTotal >= 0 ? '+' : '') + netTotal.toFixed(0) + ' Cr · ' + regimeTag);
+  if (cwStrike > 0) parts.push('CW ' + cwStrike);
+  if (pwStrike > 0) parts.push('PW ' + pwStrike);
+  return { rows: rows, subtitle: parts.join('  |  ') };
+}
+
+function rebuildTerminalCharts_(sh, radarSh, tapeSh, gexSubtitle) {
   sh.getCharts().forEach((c) => sh.removeChart(c));
   try {
-    const legendStyle = { position: 'top', textStyle: { color: '#1e293b', fontSize: 11 } };
+    const darkBg = '#0f172a';
+    const gridCol = '#1e293b';
+    const darkLegend = { position: 'top', alignment: 'center', textStyle: { color: '#cbd5e1', fontSize: 10, bold: true } };
+    const subTxt = gexSubtitle || 'Red: Short Γ Trend Fuel  |  Green: Long Γ Pin Wall  |  Gold: ★ ATM Spot';
+
+    // 1. Dark Institutional OI & Change-in-OI Wall Profile (Left)
     const oiChart = sh.newChart()
       .setChartType(Charts.ChartType.COLUMN)
       .addRange(radarSh.getRange('A30:E51'))
       .setNumHeaders(1)
       .setOption('title', 'OI & Change-in-OI Wall Profile (ATM ± 10 Strikes)')
-      .setOption('legend', legendStyle)
-      .setOption('colors', ['#10b981', '#ef4444', '#86efac', '#fca5a5'])
+      .setOption('titleTextStyle', { color: '#f8fafc', fontSize: 12, bold: true })
+      .setOption('subtitle', 'Call Resistance (Green) vs Put Support (Red) · Light Bars = Today ChgOI')
+      .setOption('subtitleTextStyle', { color: '#94a3b8', fontSize: 9 })
+      .setOption('backgroundColor', darkBg)
+      .setOption('chartArea', { left: '11%', top: '20%', width: '85%', height: '62%', backgroundColor: darkBg })
+      .setOption('legend', darkLegend)
+      .setOption('colors', ['#10b981', '#ef4444', '#6ee7b7', '#fda4af'])
+      .setOption('hAxis', { textStyle: { color: '#cbd5e1', fontSize: 9 }, slantedText: true, slantedTextAngle: 45, gridlines: { color: 'transparent' } })
+      .setOption('vAxis', { textStyle: { color: '#94a3b8', fontSize: 9 }, gridlines: { color: gridCol }, minorGridlines: { color: darkBg }, baselineColor: '#475569', format: 'short' })
+      .setOption('bar', { groupWidth: '78%' })
       .setPosition(31, 1, 0, 0)
       .setOption('width', 660)
-      .setOption('height', 320)
+      .setOption('height', 350)
       .build();
     sh.insertChart(oiChart);
 
+    // 2. Upgraded SpotGamma-Style Dealer Net Gamma Exposure Chart (Right)
     const gexChart = sh.newChart()
       .setChartType(Charts.ChartType.BAR)
-      .addRange(radarSh.getRange('A30:A51'))
-      .addRange(radarSh.getRange('F30:F51'))
+      .addRange(radarSh.getRange('H30:H51'))
+      .addRange(radarSh.getRange('I30:K51'))
       .setNumHeaders(1)
-      .setOption('title', 'Dealer Net Gamma Exposure (GEX ₹ Cr / 1% Move)')
-      .setOption('legend', { position: 'none' })
-      .setOption('hAxis', { viewWindowMode: 'pretty' })
-      .setOption('colors', ['#6366f1'])
+      .setOption('title', '⚡ Dealer Net Gamma Exposure (GEX ₹ Cr / 1% Move)')
+      .setOption('titleTextStyle', { color: '#f8fafc', fontSize: 12, bold: true })
+      .setOption('subtitle', subTxt)
+      .setOption('subtitleTextStyle', { color: '#38bdf8', fontSize: 9, bold: true })
+      .setOption('backgroundColor', darkBg)
+      .setOption('chartArea', { left: '22%', top: '20%', width: '74%', height: '68%', backgroundColor: darkBg })
+      .setOption('legend', darkLegend)
+      .setOption('isStacked', true)
+      .setOption('bar', { groupWidth: '74%' })
+      .setOption('dataOpacity', 0.96)
+      .setOption('series', {
+        0: { color: '#ef4444', targetAxisIndex: 0 },
+        1: { color: '#10b981', targetAxisIndex: 0 },
+        2: { color: '#f59e0b', targetAxisIndex: 0 },
+      })
+      .setOption('hAxis', {
+        viewWindowMode: 'pretty',
+        format: '#,##0',
+        textStyle: { color: '#cbd5e1', fontSize: 9 },
+        gridlines: { color: gridCol, count: 6 },
+        minorGridlines: { color: darkBg },
+        baselineColor: '#94a3b8',
+      })
+      .setOption('vAxis', {
+        textStyle: { color: '#f1f5f9', fontSize: 9, bold: true },
+        gridlines: { color: 'transparent' },
+      })
       .setPosition(31, 9, 0, 0)
       .setOption('width', 630)
-      .setOption('height', 320)
+      .setOption('height', 350)
       .build();
     sh.insertChart(gexChart);
 
+    // 3. Dark Institutional 30s Buyer Conviction Timeline (Bottom)
     const tapeChart = sh.newChart()
       .setChartType(Charts.ChartType.LINE)
       .addRange(tapeSh.getRange('B2:B760'))
       .addRange(tapeSh.getRange('R2:S760'))
       .setNumHeaders(1)
       .setOption('title', '30s Intraday Buyer Conviction Timeline (CE Score vs PE Score)')
-      .setOption('legend', legendStyle)
-      .setOption('colors', ['#16a34a', '#dc2626'])
+      .setOption('titleTextStyle', { color: '#f8fafc', fontSize: 12, bold: true })
+      .setOption('subtitle', 'Entry Zone ≥ 75–84  |  Green = CE Buyer Score  |  Red = PE Buyer Score')
+      .setOption('subtitleTextStyle', { color: '#94a3b8', fontSize: 9 })
+      .setOption('backgroundColor', darkBg)
+      .setOption('chartArea', { left: '5%', top: '20%', width: '92%', height: '62%', backgroundColor: darkBg })
+      .setOption('legend', darkLegend)
+      .setOption('colors', ['#22c55e', '#ef4444'])
+      .setOption('lineWidth', 2.5)
       .setOption('curveType', 'function')
       .setOption('treatLabelsAsText', true)
-      .setPosition(49, 1, 0, 0)
+      .setOption('hAxis', { textStyle: { color: '#94a3b8', fontSize: 8 }, slantedText: true, slantedTextAngle: 45, gridlines: { color: 'transparent' } })
+      .setOption('vAxis', { viewWindow: { min: 0, max: 100 }, textStyle: { color: '#cbd5e1', fontSize: 9 }, gridlines: { color: gridCol, count: 5 }, minorGridlines: { color: darkBg }, baselineColor: '#475569' })
+      .setPosition(50, 1, 0, 0)
       .setOption('width', 1310)
-      .setOption('height', 290)
+      .setOption('height', 300)
       .build();
     sh.insertChart(tapeChart);
   } catch (chartErr) {
@@ -1222,8 +1363,40 @@ function upgradeTerminalVisuals() {
     chain.setColumnWidth(5, 125);
     chain.setColumnWidth(33, 125);
   }
+  let gexSubtitle = '';
   if (radar) {
     renderRadarSectionD_(radar, null, PropertiesService.getScriptProperties(), true);
+    try {
+      // Backfill H29:L51 SpotGamma ladder directly from existing live A31:G51 + TERMINAL metrics (no data reset!)
+      radar.getRange('H29:L29').merge().setBackground('#0f172a').setFontColor('#38bdf8').setFontWeight('bold').setFontSize(8);
+      radar.getRange('H30:L30')
+        .setValues([['GEX Label', 'Short Γ (-)', 'Long Γ (+)', '★ ATM Spot', 'Cum. GEX']])
+        .setBackground('#1e293b')
+        .setFontColor('#ffffff')
+        .setFontWeight('bold')
+        .setFontSize(9);
+      const rawAG = radar.getRange(31, 1, 21, 7).getValues();
+      const ascPairs = rawAG.map((r) => ({ strike: Number(r[0]) || 0, gex: Number(r[5]) || 0 }));
+      const parseNum = (v) => {
+        const m = String(v || '').replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);
+        return m ? Number(m[0]) : 0;
+      };
+      const meta = {};
+      if (term) {
+        meta.spot = parseNum(term.getRange('B6').getValue());
+        meta.atmStrike = parseNum(term.getRange('B8').getValue());
+        meta.totalNetGex = parseNum(term.getRange('J7').getValue());
+        meta.gammaFlip = parseNum(term.getRange('N7').getValue());
+        meta.callWall = parseNum(term.getRange('J8').getValue());
+        meta.putWall = parseNum(term.getRange('L8').getValue());
+      }
+      const ladder = buildGexLadderMatrix_(ascPairs, meta);
+      radar.getRange(31, 8, 21, 5).setValues(ladder.rows);
+      radar.getRange('H29').setValue(ladder.subtitle);
+      gexSubtitle = ladder.subtitle;
+    } catch (ldErr) {
+      Logger.log('GEX ladder backfill warning: ' + ldErr);
+    }
   }
   if (paper) {
     paper.setColumnWidth(5, 235);
@@ -1238,7 +1411,7 @@ function upgradeTerminalVisuals() {
     }
   }
   if (term && radar && tape) {
-    rebuildTerminalCharts_(term, radar, tape);
+    rebuildTerminalCharts_(term, radar, tape, gexSubtitle);
   }
   SpreadsheetApp.flush();
   return { ok: true };
@@ -1287,6 +1460,10 @@ function doGet(e) {
 
   if (params.action === 'state' && token === expected) {
     return jsonResponse_(getSidebarState());
+  }
+
+  if (params.action === 'upgradeCharts' && token === expected) {
+    return jsonResponse_(upgradeTerminalVisuals());
   }
 
   if (params.action === 'paper' && token === expected) {
@@ -3661,26 +3838,53 @@ function renderRadarSheet_(ctx) {
     sh.getRange(19 + idxRows.length, 1, 8 - idxRows.length, 12).clearContent();
   }
 
-  // 3. Fixed 21-Row Chart Data Mirror (rows 31-51: ATM +- 10 strikes)
+  // 3. Fixed 21-Row Chart Data Mirror (rows 31-51: ATM +- 10 strikes) + Institutional GEX Ladder (H30:L51)
   const chartRows = [];
+  const ascPairs = [];
   for (let offset = -10; offset <= 10; offset++) {
     const idx = ctx.atmIdx + offset;
     if (idx >= 0 && idx < ctx.enriched.length) {
       const r = ctx.enriched[idx];
+      const gVal = Number(r.netGexCr.toFixed(2));
       chartRows.push([
         r.strike,
         r.ce.oi,
         r.pe.oi,
         r.ce.chgOi,
         r.pe.chgOi,
-        Number(r.netGexCr.toFixed(2)),
+        gVal,
         Number(r.straddleLtp.toFixed(2)),
       ]);
+      ascPairs.push({ strike: r.strike, gex: gVal });
     } else {
       chartRows.push([0, 0, 0, 0, 0, 0, 0]);
+      ascPairs.push({ strike: 0, gex: 0 });
     }
   }
   sh.getRange(31, 1, 21, 7).setValues(chartRows);
+  try {
+    const ladder = buildGexLadderMatrix_(ascPairs, {
+      spot: ctx.spot,
+      atmStrike: ctx.atmStrike,
+      totalNetGex: ctx.totalNetGex,
+      gammaFlip: ctx.gammaFlip,
+      callWall: ctx.callWall && ctx.callWall.strike,
+      putWall: ctx.putWall && ctx.putWall.strike,
+    });
+    sh.getRange('H30:L30').setValues([['GEX Label', 'Short Γ (-)', 'Long Γ (+)', '★ ATM Spot', 'Cum. GEX']]);
+    sh.getRange('H29').setValue(ladder.subtitle);
+    sh.getRange(31, 8, 21, 5).setValues(ladder.rows);
+    // Keep GEX chart subtitle fresh every ~6 cycles without rebuilding every 30s tick
+    if (ctx.cycle && ctx.cycle % 6 === 0) {
+      const termSh = ctx.ss.getSheetByName(SHEET_NAMES.TERMINAL);
+      if (termSh) {
+        const gexC = termSh.getCharts().find((c) => String((c.getOptions().get('title') || '')).includes('Dealer Net Gamma'));
+        if (gexC) {
+          termSh.updateChart(gexC.modify().setOption('subtitle', ladder.subtitle).build());
+        }
+      }
+    }
+  } catch (gexLadErr) {}
 
   // 4. Smart Money (D-1 EOD), Live Inst Flow & 30s Adjustment Decoder (5-card span grid A:B | C:D | E:F | G:H | I:L)
   try {
