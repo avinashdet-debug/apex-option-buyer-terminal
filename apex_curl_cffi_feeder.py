@@ -966,27 +966,39 @@ class NseCurlClient:
         })
         return sess
 
-    def warm(self, force: bool = False):
+    def warm(self, force: bool = False, max_rounds: int = 2):
         if not force and self.warmed_at > 0 and (time.time() - self.warmed_at) < 900 and self.session.cookies:
             return
         candidates = [self.impersonate] + [p for p in ("chrome", "chrome131", "chrome124", "safari") if p != self.impersonate]
+        warm_urls = ("https://www.nseindia.in/option-chain", "https://www.nseindia.in/")
+        nav_headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+        }
         last_status = 0
-        for profile in candidates:
-            try:
+        for round_idx in range(max(1, max_rounds)):
+            for profile in candidates:
                 if profile != self.impersonate:
                     self.impersonate = profile
                     self.reset()
-                resp = self.session.get(
-                    "https://www.nseindia.in/option-chain",
-                    headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
-                    timeout=20,
-                )
-                last_status = resp.status_code
-                if resp.status_code == 200:
-                    self.warmed_at = time.time()
-                    return
-            except Exception as err:
-                last_status = str(err)
+                for warm_url in warm_urls:
+                    try:
+                        resp = self.session.get(warm_url, headers=nav_headers, timeout=20)
+                        last_status = resp.status_code
+                        if resp.status_code == 200 and self.session.cookies:
+                            self.warmed_at = time.time()
+                            return
+                    except Exception as err:
+                        last_status = str(err)
+            if round_idx + 1 < max_rounds:
+                backoff = 1.5 + round_idx * 1.5
+                print(f"[curl_cffi] Warmup round {round_idx + 1}/{max_rounds} blocked (last={last_status}); retrying in {backoff:.1f}s...")
+                time.sleep(backoff)
+                self.reset()
         raise RuntimeError(f"NSE warmup failed across profiles (last={last_status})")
 
     def reset(self):
@@ -1262,6 +1274,18 @@ class NseCurlClient:
             if "__DEFAULT__" in sym_lots:
                 return sym_lots["__DEFAULT__"]
         return LOT_MAP.get(sym, 0)
+
+    def read_cached_holidays(self) -> dict[date, str]:
+        cached: dict[date, str] = {}
+        with self._cache_lock:
+            if HOLIDAY_CACHE_FILE.exists():
+                try:
+                    raw = json.loads(HOLIDAY_CACHE_FILE.read_text(encoding="utf-8"))
+                    for d_iso, desc in raw.get("fo_holidays", {}).items():
+                        cached[date.fromisoformat(d_iso)] = desc
+                except Exception:
+                    pass
+        return cached
 
     def load_holidays(self, force_refresh: bool = False) -> dict[date, str]:
         today = now_ist().date()
@@ -1748,6 +1772,17 @@ def parse_until_ist(until_str: str, ref_dt: datetime | None = None) -> tuple[int
     return int(parts[0]), int(parts[1])
 
 
+def _is_strictly_outside_nse_window(now: datetime, holidays: dict[date, str]) -> bool:
+    """True when no regular session, pre-open arm, EOD capture, or special-session check applies."""
+    today = now.date()
+    hhmmss = (now.hour, now.minute, now.second)
+    is_weekend = today.weekday() >= 5
+    is_holiday = today in holidays
+    if not is_weekend and not is_holiday:
+        return hhmmss < (8, 40, 0) or hhmmss > (15, 33, 0)
+    return hhmmss < (9, 15, 0) or hhmmss > (20, 30, 0)
+
+
 def run_push_loop(nse: NseCurlClient, cfg: dict, args):
     webapp_url = cfg["webapp_url"]
     token = cfg["token"]
@@ -1759,7 +1794,14 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
     if not webapp_url or not token:
         raise RuntimeError("Missing webapp_url or token (set in bridge_config.json or APEX_WEBAPP_URL/APEX_TOKEN env vars).")
 
-    holidays = nse.load_holidays()
+    cached_hols = nse.read_cached_holidays()
+    skip_initial_net = (
+        exit_when_closed
+        and not args.force
+        and not args.once
+        and _is_strictly_outside_nse_window(now_ist(), cached_hols)
+    )
+    holidays = cached_hols if skip_initial_net else nse.load_holidays()
     last_holiday_sync_day = now_ist().date()
     eod_final_sent_day: date | None = None
     last_heartbeat_state = ""
@@ -1905,8 +1947,22 @@ def main():
     cfg = load_config(args)
     mode_env = os.environ.get("FEEDER_MODE", "").lower().strip()
     nse = NseCurlClient(impersonate=os.environ.get("CURL_IMPERSONATE", "chrome"), proxy_url=args.proxy)
-    nse.warm(force=True)
-    print(f"[curl_cffi] Warmed NSE Akamai session cleanly ({nse.impersonate}, {len(nse.session.cookies)} cookies, zero browser).")
+    must_warm_now = bool(args.smoke_test or args.server or mode_env == "server" or args.force or args.once)
+    skip_warm_closed = (
+        not must_warm_now
+        and bool(args.exit_when_closed)
+        and _is_strictly_outside_nse_window(now_ist(), nse.read_cached_holidays())
+    )
+    if skip_warm_closed:
+        print(f"[{now_ist().strftime('%H:%M:%S')} IST] Outside NSE session window (--exit-when-closed); skipping NSE warmup to avoid off-hours 403.")
+    else:
+        try:
+            nse.warm(force=True)
+            print(f"[curl_cffi] Warmed NSE Akamai session cleanly ({nse.impersonate}, {len(nse.session.cookies)} cookies, zero browser).")
+        except Exception as err:
+            if must_warm_now:
+                raise
+            print(f"[curl_cffi] Initial warmup deferred (will retry inside loop): {err}")
 
     if args.smoke_test:
         b = nse.fetch_bundle("NIFTY", "Indices", "AUTO_NEAREST", ["NIFTY", "BANKNIFTY", "FINNIFTY"])
