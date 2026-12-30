@@ -16,7 +16,7 @@ WORKDIR /app
 COPY cloud_deploy/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY apex_curl_cffi_feeder.py ./apex_curl_cffi_feeder.py
+COPY apex_curl_cffi_feeder.py apex_bridge.py ./
 COPY nse_holidays_cache.json ./nse_holidays_cache.json
 
 ENV PYTHONUNBUFFERED=1

@@ -1,0 +1,6 @@
+**
+!cloud_deploy/
+!cloud_deploy/requirements.txt
+!apex_bridge.py
+!apex_curl_cffi_feeder.py
+!nse_holidays_cache.json

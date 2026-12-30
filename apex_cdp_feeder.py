@@ -14,16 +14,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone, date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+
+from apex_bridge import http_json, push_snapshot, read_sheet_config
 
 try:
     import websocket  # websocket-client
@@ -31,6 +32,9 @@ except ImportError:
     print("Missing 'websocket-client'. Install with: pip install websocket-client")
     sys.exit(1)
 
+CDP_ERRORS = (OSError, RuntimeError, ValueError, TypeError, LookupError, AttributeError,
+              websocket.WebSocketException)
+logger = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 DEFAULT_DEVTOOLS_FILE = Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data" / "DevToolsActivePort"
 CONFIG_FILE = Path(__file__).with_name("bridge_config.json")
@@ -113,8 +117,8 @@ class CdpClient:
     def close(self):
         try:
             self.ws.close()
-        except Exception:
-            pass
+        except (OSError, websocket.WebSocketException) as err:
+            logger.debug("Chrome feed unavailable (%s)", type(err).__name__)
 
 
 def discover_chrome_ws(port_override: int | None = None) -> str:
@@ -133,8 +137,8 @@ def discover_chrome_ws(port_override: int | None = None) -> str:
         with urllib.request.urlopen("http://127.0.0.1:9222/json/version", timeout=3) as r:
             info = json.loads(r.read().decode("utf-8"))
             return info["webSocketDebuggerUrl"]
-    except Exception:
-        pass
+    except (OSError, ValueError, KeyError) as err:
+        logger.debug("Chrome feed unavailable (%s)", type(err).__name__)
 
     raise FileNotFoundError(
         f"Chrome DevToolsActivePort not found at {DEFAULT_DEVTOOLS_FILE} and port 9222 unreachable.\n"
@@ -148,8 +152,8 @@ def now_ist() -> datetime:
 
 def parse_nse_holiday_date(s: str) -> date | None:
     try:
-        return datetime.strptime(s.strip(), "%d-%b-%Y").date()
-    except Exception:
+        return datetime.strptime(s.strip(), "%d-%b-%Y").replace(tzinfo=IST).date()
+    except ValueError:
         return None
 
 
@@ -174,12 +178,12 @@ def load_holidays(cdp: CdpClient, force_refresh: bool = False) -> dict[date, str
     if HOLIDAY_CACHE_FILE.exists() and not force_refresh:
         try:
             raw = json.loads(HOLIDAY_CACHE_FILE.read_text(encoding="utf-8"))
-            if raw.get("fetched_date") == today.isoformat():
+            if raw.get("fetched_date") == today.isoformat() and raw.get("fo_holidays"):
                 for d_iso, desc in raw.get("fo_holidays", {}).items():
                     cached[date.fromisoformat(d_iso)] = desc
                 return cached
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, AttributeError) as err:
+            logger.debug("Cache unavailable (%s)", type(err).__name__)
 
     try:
         js = """
@@ -197,20 +201,22 @@ def load_holidays(cdp: CdpClient, force_refresh: bool = False) -> dict[date, str
             if dt:
                 out_map[dt.isoformat()] = str(item.get("description", "Trading Holiday"))
                 cached[dt] = out_map[dt.isoformat()]
+        if not out_map:
+            raise ValueError("Empty holiday calendar")
         _atomic_write_text(
             HOLIDAY_CACHE_FILE,
             json.dumps({"fetched_date": today.isoformat(), "fo_holidays": out_map}, indent=2),
         )
         print(f"[CALENDAR] Synced {len(cached)} official NSE FO holidays from /api/holiday-master.")
-    except Exception as err:
+    except CDP_ERRORS as err:
         print(f"[CALENDAR] Holiday fetch warning: {err}")
         if HOLIDAY_CACHE_FILE.exists():
             try:
                 raw = json.loads(HOLIDAY_CACHE_FILE.read_text(encoding="utf-8"))
                 for d_iso, desc in raw.get("fo_holidays", {}).items():
                     cached[date.fromisoformat(d_iso)] = desc
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, AttributeError) as err:
+                logger.debug("Cache unavailable (%s)", type(err).__name__)
     return cached
 
 
@@ -255,8 +261,8 @@ def check_live_market_status(cdp: CdpClient) -> tuple[bool, str]:
             if m_dt and m_dt.group(1).lower() != now_ist().strftime("%d-%b-%Y").lower():
                 return False, f"Stale tradeDate {m_dt.group(1)} ({msg})"
             return True, msg
-    except Exception:
-        pass
+    except CDP_ERRORS as err:
+        logger.debug("Chrome feed unavailable (%s)", type(err).__name__)
     return False, "Unknown"
 
 
@@ -337,7 +343,9 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   const [rawOc, rawIndices, marketStatus, futures, rawGreeks, rawMw, rawChart, rawVixChart, rawPreOpen, rawSpC, rawSpU, rawGift, rawFiiDii, rawLd, rawMau, rawTurn, rawTurnSum, rawCallsVol, rawPutsVol] = await Promise.all(tasks);
 
   const spot = Number((rawOc && rawOc.records && rawOc.records.underlyingValue) || 0);
-  const fRows = (rawOc && rawOc.filtered && rawOc.filtered.data) || (rawOc && rawOc.records && rawOc.records.data) || [];
+  const filteredRows = rawOc && rawOc.filtered && rawOc.filtered.data;
+  const fRows = filteredRows && filteredRows.length ? filteredRows : (rawOc && rawOc.records && rawOc.records.data) || [];
+  if (!fRows.length || !rawOc.records || !rawOc.records.timestamp) throw new Error('Incomplete NSE option chain');
   let trimmedRows = fRows;
   if (fRows.length > 50 && spot > 0) {{
     const sorted = fRows.slice().sort((a, b) => Number(a.strikePrice) - Number(b.strikePrice));
@@ -804,23 +812,6 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
 """
 
 
-def http_json(url: str, data: dict | None = None, timeout: float = 35.0, retries: int = 3) -> dict:
-    body = json.dumps(data).encode("utf-8") if data is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    last_err: Exception | None = None
-    for attempt in range(retries):
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST" if data is not None else "GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
-            last_err = err
-            if attempt + 1 < retries:
-                time.sleep(2.0 * (attempt + 1))
-    assert last_err is not None
-    raise last_err
-
-
 def send_heartbeat(webapp_url: str, token: str, status_label: str, banner_title: str, message: str, next_holiday: str) -> bool:
     try:
         res = http_json(
@@ -837,8 +828,8 @@ def send_heartbeat(webapp_url: str, token: str, status_label: str, banner_title:
             },
             timeout=20,
         )
-        return bool(res.get("ok", True))
-    except Exception as err:
+        return res.get("heartbeat") is True
+    except CDP_ERRORS as err:
         print(f"[SCHEDULER] Heartbeat warning: {err}")
         return False
 
@@ -867,16 +858,18 @@ class CdpTransportError(Exception):
     """Raised only when the Chrome DevTools WebSocket/session itself drops."""
 
 
-def connect_cdp(port_override: int | None) -> CdpClient:
+def connect_cdp(port_override: int | None, *, once: bool = False) -> CdpClient:
     while True:
         try:
             ws_url = discover_chrome_ws(port_override)
-            print(f"[CDP] Connecting to Chrome: {ws_url}")
+            print("[CDP] Connecting to Chrome...")
             cdp = CdpClient(ws_url)
             cdp.attach_nse_page()
             print("[CDP] Attached to https://www.nseindia.in/option-chain tab!")
             return cdp
-        except Exception as conn_err:
+        except CDP_ERRORS as conn_err:
+            if once:
+                raise SystemExit("Could not connect to Chrome for single push") from None
             print(f"[CDP] Waiting for Chrome remote debugging ({conn_err}); retrying in 5s...")
             time.sleep(5)
 
@@ -896,7 +889,7 @@ def main():
     token = cfg["token"]
     interval = max(10, int(cfg.get("interval", 30)))
 
-    cdp = connect_cdp(args.port or None)
+    cdp = connect_cdp(args.port or None, once=args.once)
     holidays = load_holidays(cdp)
     last_holiday_sync_day = now_ist().date()
     eod_final_sent_day: date | None = None
@@ -973,14 +966,13 @@ def main():
 
             # ACTIVE 30-SECOND STREAMING CYCLE
             last_heartbeat_state = ""
-            cycle_start = time.time()
+            cycle_start = time.monotonic()
             now_str = now.strftime("%H:%M:%S")
             try:
-                sep = "&" if "?" in webapp_url else "?"
-                sheet_cfg = http_json(f"{webapp_url}{sep}action=config&token={urllib.parse.quote(token)}", timeout=15)
-                symbol = sheet_cfg.get("symbol", "NIFTY")
-                asset_type = sheet_cfg.get("assetType", "Indices")
-                expiry_mode = sheet_cfg.get("expiryMode", "AUTO_NEAREST")
+                sheet_cfg = read_sheet_config(webapp_url, token)
+                symbol = sheet_cfg["symbol"]
+                asset_type = sheet_cfg["assetType"]
+                expiry_mode = sheet_cfg["expiryMode"]
                 scan_symbols = sheet_cfg.get("scanSymbols", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"])
                 if not args.interval and sheet_cfg.get("intervalSec"):
                     interval = max(10, int(sheet_cfg["intervalSec"]))
@@ -988,7 +980,7 @@ def main():
                 js = build_nse_fetch_js(symbol, asset_type, expiry_mode, scan_symbols)
                 try:
                     bundle = cdp.eval_async(js)
-                except Exception as cdp_err:
+                except CDP_ERRORS as cdp_err:
                     err_txt = str(cdp_err)
                     if "Browser JS exception" in err_txt:
                         raise RuntimeError(f"NSE page JS/API error (CDP kept alive): {err_txt}") from cdp_err
@@ -1000,7 +992,7 @@ def main():
                         raise CdpTransportError(err_txt) from cdp_err
 
                 if not isinstance(bundle, dict):
-                    raise RuntimeError("CDP JS evaluation returned empty/null bundle")
+                    raise TypeError("CDP JS evaluation returned empty/null bundle")
 
                 bundle["token"] = token
                 bundle["source"] = "CHROME-CDP-30s"
@@ -1008,32 +1000,28 @@ def main():
                 bundle["nextHoliday"] = nex_hol
                 bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
 
-                res = http_json(webapp_url, data=bundle, timeout=40)
-                if res.get("ok"):
-                    if eod_attempt:
-                        eod_final_sent_day = today
-                    print(
-                        f"[{now_str} IST] Cycle #{res.get('cycle')} | {res.get('symbol')} {res.get('expiry')} "
-                        f"| Spot={res.get('spot')} | CE={res.get('ceScore')} PE={res.get('peScore')} "
-                        f"| {res.get('verdict')} | GAS {res.get('latencyMs')}ms"
-                    )
-                else:
-                    print(f"[{now_str} IST] GAS error (CDP kept alive): {res}")
-
+                if not push_snapshot(webapp_url, bundle, now_str):
+                    raise RuntimeError("Snapshot was not applied")
+                if eod_attempt:
+                    eod_final_sent_day = today
             except CdpTransportError as cdp_conn_err:
+                if args.once:
+                    raise SystemExit("CDP transport dropped before snapshot confirmation") from None
                 print(f"[{now_str} IST] CDP transport dropped ({cdp_conn_err}); reconnecting...")
                 try:
                     cdp.close()
-                except Exception:
-                    pass
+                except CDP_ERRORS as err:
+                    logger.debug("Chrome feed unavailable (%s)", type(err).__name__)
                 cdp = connect_cdp(args.port or None)
-            except Exception as err:
+            except CDP_ERRORS as err:
                 print(f"[{now_str} IST] Cycle warning (CDP kept alive): {err}")
+                if args.once:
+                    raise SystemExit(1) from None
 
             if args.once:
                 break
 
-            elapsed = time.time() - cycle_start
+            elapsed = time.monotonic() - cycle_start
             time.sleep(max(2.0, interval - elapsed))
     except KeyboardInterrupt:
         print("\nStopped by user.")

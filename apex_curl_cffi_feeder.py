@@ -9,7 +9,7 @@ Runs completely headless with Chrome TLS/JA3/HTTP2 impersonation (curl_cffi):
          Script Web App doPost(e), ideal on an always-on Cloud VM / VPS / Docker.
       2) Cloud HTTP Relay Mode (--server --port 8080): serves live JSON bundles at
          GET /bundle for Google Apps Script's own 1-minute cloud triggers.
-  - Built-in IST Auto-Scheduler (09:08 arm -> 09:15:00 ON -> 15:30:30 EOD + OFF)
+  - Built-in IST Auto-Scheduler (08:40 arm -> 09:15:00 ON -> 15:30:30 EOD + OFF)
     with live /api/holiday-master (FO) & /api/marketStatus special-session support.
 """
 
@@ -20,6 +20,7 @@ import csv
 import hmac
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -27,13 +28,13 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from apex_bridge import http_json, push_snapshot, read_sheet_config
 
 try:
     from curl_cffi import requests as cf_requests
@@ -41,6 +42,10 @@ except ImportError:
     print("Missing 'curl_cffi'. Install with: pip install curl_cffi")
     sys.exit(1)
 
+# Recover from transport and upstream format failures. Programming errors should surface.
+FEED_ERRORS = (OSError, RuntimeError, ValueError, TypeError, LookupError, AttributeError,
+               ArithmeticError, csv.Error, zipfile.BadZipFile)
+logger = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 CONFIG_FILE = Path(__file__).with_name("bridge_config.json")
 HOLIDAY_CACHE_FILE = Path(__file__).with_name("nse_holidays_cache.json")
@@ -100,26 +105,9 @@ def now_ist() -> datetime:
 
 def parse_nse_holiday_date(s: str) -> date | None:
     try:
-        return datetime.strptime(s.strip(), "%d-%b-%Y").date()
-    except Exception:
+        return datetime.strptime(s.strip(), "%d-%b-%Y").replace(tzinfo=IST).date()
+    except ValueError:
         return None
-
-
-def http_json(url: str, data: dict | None = None, timeout: float = 35.0, retries: int = 3) -> dict:
-    body = json.dumps(data, ensure_ascii=True).encode("utf-8") if data is not None else None
-    headers = {"Content-Type": "application/json; charset=utf-8"} if data is not None else {}
-    last_err: Exception | None = None
-    for attempt in range(retries):
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST" if data is not None else "GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
-            last_err = err
-            if attempt + 1 < retries:
-                time.sleep(2.0 * (attempt + 1))
-    assert last_err is not None
-    raise last_err
 
 
 def _num(val, default: float = 0.0) -> float:
@@ -404,7 +392,7 @@ def _extract_oi_spurts(
     for grp in groups:
         if not isinstance(grp, dict):
             continue
-        for _, items in grp.items():
+        for items in grp.values():
             if not isinstance(items, list):
                 continue
             for item in items:
@@ -433,13 +421,9 @@ def _extract_oi_spurts(
                     }
                     if len(highlights) < 6:
                         highlights.append(f"{side}{_strike_key(item.get('strikePrice'))}:{qtype}")
-                    if side == "CE" and qtype in ("RR", "SR"):
+                    if side == "CE" and qtype in ("RR", "SR") or side == "PE" and qtype in ("RS", "SS"):
                         ce_bull_cnt += 1
-                    elif side == "PE" and qtype in ("RS", "SS"):
-                        ce_bull_cnt += 1
-                    elif side == "PE" and qtype in ("RR", "SR"):
-                        pe_bull_cnt += 1
-                    elif side == "CE" and qtype in ("RS", "SS"):
+                    elif side == "PE" and qtype in ("RR", "SR") or side == "CE" and qtype in ("RS", "SS"):
                         pe_bull_cnt += 1
 
     und_info = None
@@ -492,7 +476,7 @@ _INST_CLIENT_RE = re.compile(
     r"CLSA|MACQUARIE|BARCLAYS|DEUTSCHE|SOCIETE|GIC|TEMASEK|ADIA|NORGES|CPPIB|"
     r"SBI|HDFC|ICICI|NIPPON|KOTAK|AXIS|MIRAE|DSP|MOTILAL|EDELWEISS|INVESCO|FRANKLIN|"
     r"PGIM|ABERDEEN|CAPITAL|ASSET|ADVISORS|PARTNERS|TRUST|SICAV|LP|LLC|PLC)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -923,9 +907,8 @@ def _is_nse_market_open_payload(st: dict | None, today_ist: date | None = None) 
         return False, msg
     tdate = str(cm.get("tradeDate", "")).strip()
     m_dt = re.search(r"(\d{2}-[A-Za-z]{3}-\d{4})", tdate)
-    if m_dt and today_ist is not None:
-        if m_dt.group(1).lower() != today_ist.strftime("%d-%b-%Y").lower():
-            return False, f"Stale tradeDate {m_dt.group(1)} ({msg})"
+    if m_dt and today_ist is not None and m_dt.group(1).lower() != today_ist.strftime("%d-%b-%Y").lower():
+        return False, f"Stale tradeDate {m_dt.group(1)} ({msg})"
     return True, msg
 
 
@@ -992,8 +975,8 @@ class NseCurlClient:
                         if resp.status_code == 200 and self.session.cookies:
                             self.warmed_at = time.time()
                             return
-                    except Exception as err:
-                        last_status = str(err)
+                    except (OSError, ValueError, RuntimeError) as err:
+                        last_status = type(err).__name__
             if round_idx + 1 < max_rounds:
                 backoff = 1.5 + round_idx * 1.5
                 print(f"[curl_cffi] Warmup round {round_idx + 1}/{max_rounds} blocked (last={last_status}); retrying in {backoff:.1f}s...")
@@ -1004,8 +987,8 @@ class NseCurlClient:
     def reset(self):
         try:
             self.session.close()
-        except Exception:
-            pass
+        except (OSError, ValueError, RuntimeError) as err:
+            logger.debug("Optional data unavailable (%s)", type(err).__name__)
         self.session = self._new_session()
         self.warmed_at = 0.0
 
@@ -1031,7 +1014,7 @@ class NseCurlClient:
         for host in ARCHIVE_HOSTS:
             try:
                 return self.get_text(host + rel_path, timeout=timeout)
-            except Exception as err:
+            except (OSError, ValueError, RuntimeError) as err:
                 last_err = err
         assert last_err is not None
         raise last_err
@@ -1056,8 +1039,8 @@ class NseCurlClient:
                             out = dict(disk)
                             out["inBan"] = symbol.upper() in (out.get("banList") or [])
                             return out
-                    except Exception:
-                        pass
+                    except (OSError, ValueError, TypeError, AttributeError) as err:
+                        logger.debug("Cache unavailable (%s)", type(err).__name__)
 
         out: dict = {
             "v": 3,
@@ -1091,10 +1074,10 @@ class NseCurlClient:
                             out["diiCashNet"] = round(net_v, 2)
                             out["cashDate"] = str(item.get("date") or out["cashDate"])
                             cash_ok = True
-            except Exception:
-                pass
+            except FEED_ERRORS as err:
+                logger.debug("Optional data unavailable (%s)", type(err).__name__)
 
-        for back_days in range(0, 6):
+        for back_days in range(6):
             d_cand = today - timedelta(days=back_days)
             if d_cand.weekday() >= 5:
                 continue
@@ -1110,11 +1093,11 @@ class NseCurlClient:
                         parsed_v = _parse_participant_oi_csv(vol_txt)
                         if parsed_v:
                             out["participantVol"] = parsed_v
-                    except Exception:
-                        pass
+                    except FEED_ERRORS as err:
+                        logger.debug("Optional data unavailable (%s)", type(err).__name__)
                     break
-            except Exception:
-                continue
+            except FEED_ERRORS as err:
+                logger.debug("Archive unavailable (%s)", type(err).__name__)
 
         # During trading hours (< 16:00 IST), enforce today's active ban list first; after close check tomorrow then today
         ban_offsets = (1, 0, -1) if now.hour >= 16 else (0, -1, 1)
@@ -1129,8 +1112,8 @@ class NseCurlClient:
                 out["banList"] = bans
                 ban_ok = True
                 break
-            except Exception:
-                continue
+            except FEED_ERRORS as err:
+                logger.debug("Archive unavailable (%s)", type(err).__name__)
 
         had_any = cash_ok or part_ok or ban_ok
         with self._cache_lock:
@@ -1141,8 +1124,8 @@ class NseCurlClient:
             if had_any:
                 try:
                     _atomic_write_text(SMART_MONEY_CACHE_FILE, json.dumps(out))
-                except Exception:
-                    pass
+                except (OSError, ValueError, TypeError, AttributeError) as err:
+                    logger.debug("Cache unavailable (%s)", type(err).__name__)
         out["inBan"] = symbol.upper() in (out.get("banList") or [])
         return out
 
@@ -1160,8 +1143,8 @@ class NseCurlClient:
                             self._daily_meta_at = time.time()
                             self._daily_meta_ttl = 3600.0
                             return disk
-                    except Exception:
-                        pass
+                    except (OSError, ValueError, TypeError, AttributeError) as err:
+                        logger.debug("Cache unavailable (%s)", type(err).__name__)
 
         out: dict = {"fetchedAtEpoch": time.time(), "asOf": "", "rvMap": {}, "mwplMap": {}, "nearBan": []}
         try:
@@ -1185,7 +1168,7 @@ class NseCurlClient:
                             mp = _parse_combineoi_csv(zf.read(csv_nm).decode("utf-8", errors="replace"))
                             out["mwplMap"] = mp
                             out["nearBan"] = [f"{s}:{p:.0f}%" for s, p in sorted(mp.items(), key=lambda kv: kv[1], reverse=True) if 80.0 <= p < 95.0][:6]
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] daily-reports meta skipped: {err}")
 
         had_any = bool(out["rvMap"] or out["mwplMap"])
@@ -1196,8 +1179,8 @@ class NseCurlClient:
             if had_any:
                 try:
                     _atomic_write_text(DAILY_META_CACHE_FILE, json.dumps(out))
-                except Exception:
-                    pass
+                except (OSError, ValueError, TypeError, AttributeError) as err:
+                    logger.debug("Cache unavailable (%s)", type(err).__name__)
         return out
 
     def load_preopen_fo(self) -> dict | None:
@@ -1219,8 +1202,8 @@ class NseCurlClient:
                 with self._cache_lock:
                     self._preopen_cache = (today_s, parsed)
                 return dict(parsed)
-        except Exception:
-            pass
+        except FEED_ERRORS as err:
+            logger.debug("Optional data unavailable (%s)", type(err).__name__)
         with self._cache_lock:
             self._preopen_fail_at = time.time()
         return None
@@ -1239,8 +1222,8 @@ class NseCurlClient:
                             self._mktlots_at = time.time()
                             self._mktlots_ttl = 21600.0
                             return self._mktlots_cache
-                    except Exception:
-                        pass
+                    except (OSError, ValueError, TypeError, AttributeError) as err:
+                        logger.debug("Cache unavailable (%s)", type(err).__name__)
         try:
             txt = self._fetch_archive_text("/content/fo/fo_mktlots.csv", timeout=12.0)
             lots = _parse_mktlots_csv(txt)
@@ -1251,10 +1234,10 @@ class NseCurlClient:
                     self._mktlots_ttl = 21600.0
                     try:
                         _atomic_write_text(MKTLOTS_CACHE_FILE, json.dumps({"fetchedAtEpoch": time.time(), "lots": lots}))
-                    except Exception:
-                        pass
+                    except (OSError, ValueError, TypeError, AttributeError) as err:
+                        logger.debug("Cache unavailable (%s)", type(err).__name__)
                 return lots
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] fo_mktlots skipped (120s backoff): {err}")
         with self._cache_lock:
             self._mktlots_at = time.time()
@@ -1283,8 +1266,8 @@ class NseCurlClient:
                     raw = json.loads(HOLIDAY_CACHE_FILE.read_text(encoding="utf-8"))
                     for d_iso, desc in raw.get("fo_holidays", {}).items():
                         cached[date.fromisoformat(d_iso)] = desc
-                except Exception:
-                    pass
+                except (OSError, ValueError, TypeError, AttributeError) as err:
+                    logger.debug("Cache unavailable (%s)", type(err).__name__)
         return cached
 
     def load_holidays(self, force_refresh: bool = False) -> dict[date, str]:
@@ -1294,12 +1277,12 @@ class NseCurlClient:
             if HOLIDAY_CACHE_FILE.exists() and not force_refresh:
                 try:
                     raw = json.loads(HOLIDAY_CACHE_FILE.read_text(encoding="utf-8"))
-                    if raw.get("fetched_date") == today.isoformat():
+                    if raw.get("fetched_date") == today.isoformat() and raw.get("fo_holidays"):
                         for d_iso, desc in raw.get("fo_holidays", {}).items():
                             cached[date.fromisoformat(d_iso)] = desc
                         return cached
-                except Exception:
-                    pass
+                except (OSError, ValueError, TypeError, AttributeError) as err:
+                    logger.debug("Cache unavailable (%s)", type(err).__name__)
 
         try:
             data = self.get_json("/api/holiday-master?type=trading", timeout=15.0)
@@ -1310,13 +1293,15 @@ class NseCurlClient:
                 if dt:
                     out_map[dt.isoformat()] = str(item.get("description", "Trading Holiday"))
                     cached[dt] = out_map[dt.isoformat()]
+            if not out_map:
+                raise ValueError("Empty holiday calendar")
             with self._cache_lock:
                 _atomic_write_text(
                     HOLIDAY_CACHE_FILE,
                     json.dumps({"fetched_date": today.isoformat(), "fo_holidays": out_map}, indent=2),
                 )
             print(f"[CALENDAR] Synced {len(cached)} official NSE FO holidays via curl_cffi.")
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[CALENDAR] Holiday fetch warning: {err}")
             with self._cache_lock:
                 if HOLIDAY_CACHE_FILE.exists():
@@ -1324,16 +1309,16 @@ class NseCurlClient:
                         raw = json.loads(HOLIDAY_CACHE_FILE.read_text(encoding="utf-8"))
                         for d_iso, desc in raw.get("fo_holidays", {}).items():
                             cached[date.fromisoformat(d_iso)] = desc
-                    except Exception:
-                        pass
+                    except (OSError, ValueError, TypeError, AttributeError) as err:
+                        logger.debug("Cache unavailable (%s)", type(err).__name__)
         return cached
 
     def check_live_market_status(self) -> tuple[bool, str]:
         try:
             st = self.get_json("/api/marketStatus", timeout=12.0)
             return _is_nse_market_open_payload(st, now_ist().date())
-        except Exception:
-            pass
+        except FEED_ERRORS as err:
+            logger.debug("Optional data unavailable (%s)", type(err).__name__)
         return False, "Unknown"
 
     def fetch_bundle(
@@ -1362,12 +1347,12 @@ class NseCurlClient:
 
         try:
             raw_indices = self.get_json("/api/allIndices")
-        except Exception:
+        except FEED_ERRORS:
             raw_indices = None
 
         try:
             market_status = self.get_json("/api/marketStatus")
-        except Exception:
+        except FEED_ERRORS:
             market_status = None
 
         fut_idx = FUT_INDEX_MAP.get(sym, "")
@@ -1375,11 +1360,13 @@ class NseCurlClient:
         if fut_idx:
             try:
                 futures = self.get_json(f"/api/liveEquity-derivatives?index={urllib.parse.quote(fut_idx)}")
-            except Exception:
+            except FEED_ERRORS:
                 futures = None
 
         spot = float((raw_oc.get("records") or {}).get("underlyingValue") or 0)
         f_rows = (raw_oc.get("filtered") or {}).get("data") or (raw_oc.get("records") or {}).get("data") or []
+        if not f_rows or not (raw_oc.get("records") or {}).get("timestamp"):
+            raise RuntimeError(f"Incomplete NSE option chain for {sym}")
         trimmed_rows = f_rows
         if len(f_rows) > 50 and spot > 0:
             sorted_rows = sorted(f_rows, key=lambda r: float(r.get("strikePrice") or 0))
@@ -1399,7 +1386,7 @@ class NseCurlClient:
                 referer="https://www.nseindia.in/market-data/option-greek",
             )
             greek_lookup, greek_summary = _extract_option_greeks(raw_greeks, target_strikes)
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] OptionGreekApi skipped: {err}")
 
         idx_name = INDEX_NAME_MAP.get(sym, "NIFTY 50") if asset_type.strip().lower().startswith("ind") else "NIFTY 50"
@@ -1418,7 +1405,7 @@ class NseCurlClient:
                     referer="https://www.nseindia.in/market-data/live-equity-market",
                 )
                 constituents = _extract_constituents(raw_mw_n50, "NIFTY 50")
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] marketWatchApi skipped: {err}")
 
         chart_metrics = None
@@ -1442,7 +1429,7 @@ class NseCurlClient:
                         with self._cache_lock:
                             self._chart_cache[chart_idx] = (time.time(), cm_parsed)
                         chart_metrics = dict(cm_parsed)
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] chart-databyindex skipped: {err}")
 
         vix_metrics = None
@@ -1463,7 +1450,7 @@ class NseCurlClient:
                     with self._cache_lock:
                         self._chart_cache["INDIA VIX"] = (time.time(), vm)
                     vix_metrics = dict(vm)
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] INDIA VIX chart skipped: {err}")
 
         preopen_fo = self.load_preopen_fo()
@@ -1489,7 +1476,7 @@ class NseCurlClient:
                 referer="https://www.nseindia.in/market-data/oi-spurts",
             )
             oi_spurts = _extract_oi_spurts(raw_sp_c, raw_sp_u, sym, expiry)
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] oi-spurts skipped: {err}")
 
         gift_nifty = None
@@ -1500,13 +1487,13 @@ class NseCurlClient:
                 referer="https://www.nseindia.in/",
             )
             gift_nifty = _extract_gift_nifty(raw_gn)
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] getGiftNifty skipped: {err}")
 
         smart_money = None
         try:
             smart_money = self.load_smart_money(sym)
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] smartMoney skipped: {err}")
 
         live_inst_flow = None
@@ -1519,34 +1506,34 @@ class NseCurlClient:
                 raw_ld = raw_mau = raw_calls = raw_puts = raw_turn = raw_turn_sum = None
                 try:
                     raw_ld = self.get_json("/api/snapshot-capital-market-largedeal", timeout=6.0, referer="https://www.nseindia.in/market-data/large-deals")
-                except Exception:
-                    pass
+                except FEED_ERRORS as err:
+                    logger.debug("Optional data unavailable (%s)", type(err).__name__)
                 try:
                     raw_mau = self.get_json("/api/live-analysis-most-active-underlying", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-underlying")
-                except Exception:
-                    pass
+                except FEED_ERRORS as err:
+                    logger.debug("Optional data unavailable (%s)", type(err).__name__)
                 try:
                     is_eq_opt = asset_type.strip().lower().startswith("equit")
                     ce_q = "calls-stocks-vol" if is_eq_opt else "calls-index-vol"
                     pe_q = "puts-stocks-vol" if is_eq_opt else "puts-index-vol"
                     raw_calls = self.get_json(f"/api/snapshot-derivatives-equity?index={ce_q}", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-contracts")
                     raw_puts = self.get_json(f"/api/snapshot-derivatives-equity?index={pe_q}", timeout=6.0, referer="https://www.nseindia.in/market-data/most-active-contracts")
-                except Exception:
-                    pass
+                except FEED_ERRORS as err:
+                    logger.debug("Optional data unavailable (%s)", type(err).__name__)
                 try:
                     raw_turn = self.get_json("/api/NextApi/apiClient?functionName=getMarketTurnover", timeout=6.0, referer="https://www.nseindia.in/")
-                except Exception:
-                    pass
+                except FEED_ERRORS as err:
+                    logger.debug("Optional data unavailable (%s)", type(err).__name__)
                 try:
                     raw_turn_sum = self.get_json("/api/NextApi/apiClient?functionName=getMarketTurnoverSummary", timeout=6.0, referer="https://www.nseindia.in/")
-                except Exception:
-                    pass
+                except FEED_ERRORS as err:
+                    logger.debug("Optional data unavailable (%s)", type(err).__name__)
                 inst_parsed = _extract_live_inst_flow(raw_ld, raw_mau, raw_calls, raw_puts, raw_turn, sym, raw_turn_sum)
                 if inst_parsed:
                     with self._cache_lock:
                         self._inst_flow_cache[sym] = (time.time(), inst_parsed)
                     live_inst_flow = dict(inst_parsed)
-        except Exception as err:
+        except FEED_ERRORS as err:
             print(f"[WARN] liveInstFlow skipped: {err}")
 
         option_chain = {
@@ -1623,8 +1610,8 @@ class NseCurlClient:
 
                 bias = "BULLISH (PE WRITERS)" if pe_chg > ce_chg * 1.15 else "BEARISH (CE WRITERS)" if ce_chg > pe_chg * 1.15 else "BALANCED"
                 scan_summaries.append({"symbol": scan_sym, "pcrOi": pcr_oi, "netGex": net_gex, "verdict": bias})
-            except Exception:
-                pass
+            except FEED_ERRORS as err:
+                logger.debug("Optional data unavailable (%s)", type(err).__name__)
 
         return {
             "symbol": sym,
@@ -1685,8 +1672,8 @@ def send_heartbeat(webapp_url: str, token: str, status_label: str, banner_title:
             },
             timeout=20,
         )
-        return bool(res.get("ok", True))
-    except Exception as err:
+        return res.get("heartbeat") is True
+    except FEED_ERRORS as err:
         print(f"[SCHEDULER] Heartbeat warning: {err}")
         return False
 
@@ -1745,8 +1732,9 @@ def serve_relay(nse: NseCurlClient, token: str, host: str, port: int):
                     bundle["nextHoliday"] = next_holiday_label(holidays, now_ist().date())
                     bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
                     self._send_json(200, bundle)
-                except Exception as err:
-                    self._send_json(502, {"ok": False, "error": str(err)})
+                except FEED_ERRORS as err:
+                    print(f"[RELAY] Bundle failed ({type(err).__name__})")
+                    self._send_json(502, {"ok": False, "error": "Upstream data unavailable"})
                 return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -1805,6 +1793,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
     last_holiday_sync_day = now_ist().date()
     eod_final_sent_day: date | None = None
     last_heartbeat_state = ""
+    attempted = confirmed = 0
 
     while True:
         now = now_ist()
@@ -1883,14 +1872,14 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
                 continue
 
         last_heartbeat_state = ""
-        cycle_start = time.time()
+        attempted += 1
+        cycle_start = time.monotonic()
         now_str = now.strftime("%H:%M:%S")
         try:
-            sep = "&" if "?" in webapp_url else "?"
-            sheet_cfg = http_json(f"{webapp_url}{sep}action=config&token={urllib.parse.quote(token)}", timeout=15)
-            symbol = sheet_cfg.get("symbol", "NIFTY")
-            asset_type = sheet_cfg.get("assetType", "Indices")
-            expiry_mode = sheet_cfg.get("expiryMode", "AUTO_NEAREST")
+            sheet_cfg = read_sheet_config(webapp_url, token)
+            symbol = sheet_cfg["symbol"]
+            asset_type = sheet_cfg["assetType"]
+            expiry_mode = sheet_cfg["expiryMode"]
             scan_symbols = sheet_cfg.get("scanSymbols", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"])
             if not args.interval and sheet_cfg.get("intervalSec"):
                 interval = max(10, int(sheet_cfg["intervalSec"]))
@@ -1902,20 +1891,12 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
             bundle["nextHoliday"] = nex_hol
             bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
 
-            res = http_json(webapp_url, data=bundle, timeout=40)
-            if res.get("ok"):
-                if eod_attempt:
-                    eod_final_sent_day = today
-                print(
-                    f"[{now_str} IST] Cycle #{res.get('cycle')} | {res.get('symbol')} {res.get('expiry')} "
-                    f"| Spot={res.get('spot')} | CE={res.get('ceScore')} PE={res.get('peScore')} "
-                    f"| {res.get('verdict')} | GAS {res.get('latencyMs')}ms"
-                )
-            else:
-                print(f"[{now_str} IST] GAS error: {res}")
-                if args.once:
-                    sys.exit(1)
-        except Exception as err:
+            if not push_snapshot(webapp_url, bundle, now_str):
+                raise RuntimeError("Snapshot was not applied")
+            if eod_attempt:
+                eod_final_sent_day = today
+            confirmed += 1
+        except FEED_ERRORS as err:
             print(f"[{now_str} IST] Cycle warning: {err}")
             if args.once:
                 sys.exit(1)
@@ -1923,8 +1904,13 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
         if args.once:
             break
 
-        elapsed = time.time() - cycle_start
+        elapsed = time.monotonic() - cycle_start
         time.sleep(max(2.0, interval - elapsed))
+
+    if attempted:
+        print(f"[BRIDGE] Confirmed {confirmed}/{attempted} snapshot requests.")
+        if not confirmed:
+            raise RuntimeError("No snapshots confirmed during this run")
 
 
 def main():
@@ -1938,7 +1924,7 @@ def main():
     parser.add_argument("--host", default="0.0.0.0", help="Relay HTTP bind host (default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")), help="Relay HTTP port (default $PORT or 8080)")
     parser.add_argument("--proxy", default=os.environ.get("APEX_PROXY_URL", ""), help="Optional HTTP/SOCKS proxy URL")
-    parser.add_argument("--until-ist", default="", help="Stop cleanly at IST HH:MM or 'auto' (12:25 AM-handoff / 15:33 EOD)")
+    parser.add_argument("--until-ist", default="", help="Stop cleanly at IST HH:MM or 'auto' (12:25 midday handoff / 15:33 EOD)")
     parser.add_argument("--max-minutes", type=int, default=0, help="Graceful runtime limit in minutes")
     parser.add_argument("--exit-when-closed", action="store_true", help="Send standby heartbeat and exit if market closed/holiday")
     parser.add_argument("--smoke-test", action="store_true", help="Verify NSE curl_cffi live fetch without posting to Google Sheets")
@@ -1959,7 +1945,7 @@ def main():
         try:
             nse.warm(force=True)
             print(f"[curl_cffi] Warmed NSE Akamai session cleanly ({nse.impersonate}, {len(nse.session.cookies)} cookies, zero browser).")
-        except Exception as err:
+        except FEED_ERRORS as err:
             if must_warm_now:
                 raise
             print(f"[curl_cffi] Initial warmup deferred (will retry inside loop): {err}")

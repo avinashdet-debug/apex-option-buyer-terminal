@@ -189,7 +189,8 @@
   <script>
     let directLoop = false;
     let directInFlight = false;
-    let countdown = 30;
+    let refreshSeconds = 30;
+    let countdown = refreshSeconds;
     let uiTimer = null;
     let lastExpiriesKey = '';
     const dirtyFields = { sym: false, exp: false, paper: false };
@@ -231,7 +232,8 @@
           directInFlight = false;
           if (btn) btn.disabled = false;
           if (res && res.ok) {
-            setMsg(res.skipped ? ('Skipped: ' + res.skipped) : ('Updated #' + res.cycle + ' (' + res.latencyMs + 'ms)'), false);
+            const message = res.ghWake ? 'Cloud feeder wake requested' : 'Updated #' + res.cycle + ' (' + res.latencyMs + 'ms)';
+            setMsg(res.skipped ? ('Skipped: ' + res.skipped) : message, false);
           } else {
             setMsg((res && res.error) || 'Direct fetch failed', true);
           }
@@ -259,7 +261,7 @@
           dirtyFields.exp = false;
           dirtyFields.paper = false;
           renderState(st);
-          setMsg('Config saved! Next 30s tick uses ' + sym, false);
+          setMsg('Config saved! Next tick uses ' + st.config.symbol, false);
         })
         .withFailureHandler((err) => {
           if (btn) btn.disabled = false;
@@ -271,7 +273,7 @@
     function toggleLoop() {
       directLoop = !directLoop;
       const btn = document.getElementById('loopBtn');
-      btn.textContent = directLoop ? 'Stop 30s Direct Loop' : 'Start 30s Direct Loop';
+      btn.textContent = (directLoop ? 'Stop ' : 'Start ') + refreshSeconds + 's Direct Loop';
       btn.className = directLoop ? 'btn-red' : 'btn-green';
       if (directLoop) {
         countdown = 1;
@@ -358,6 +360,9 @@
 
       const activeId = document.activeElement ? document.activeElement.id : '';
       if (s.config) {
+        refreshSeconds = Math.max(10, Math.floor(Number(s.config.intervalSec) || 30));
+        countdown = Math.min(countdown, refreshSeconds);
+        document.getElementById('loopBtn').textContent = (directLoop ? 'Stop ' : 'Start ') + refreshSeconds + 's Direct Loop';
         if (!dirtyFields.sym && activeId !== 'symInput') document.getElementById('symInput').value = s.config.symbol || 'NIFTY';
         if (!dirtyFields.paper && activeId !== 'paperChk') document.getElementById('paperChk').checked = !!s.config.paperEnabled;
         document.getElementById('webappUrl').textContent = s.config.webAppUrl || '(Deploy Web App in Apps Script)';
@@ -389,7 +394,7 @@
             countdown--;
             document.getElementById('timerVal').textContent = 'Direct fetch in: ' + countdown + 's';
             if (countdown <= 0) {
-              countdown = 30;
+              countdown = refreshSeconds;
               directRefresh(false);
             }
           } else {
