@@ -877,7 +877,7 @@ def _bsm_price(side: str, s: float, k: float, t: float, sigma: float) -> float:
     return s * _norm_cdf(d1) - k * _norm_cdf(d2) if side == "CE" else k * _norm_cdf(-d2) - s * _norm_cdf(-d1)
 
 
-def _solve_atm_iv(side: str, px: float, s: float, k: float, t: float, fallback: float = 0.14) -> float:
+def _solve_atm_iv(side: str, px: float, s: float, k: float, t: float, fallback: float) -> float:
     if px <= 0 or s <= 0 or k <= 0 or t <= 0:
         return fallback
     intrinsic = max(0.0, s - k) if side == "CE" else max(0.0, k - s)
@@ -1572,17 +1572,19 @@ class NseCurlClient:
                 oc = self.get_json(f"/api/option-chain-v3?type=Indices&symbol={urllib.parse.quote(scan_sym)}&expiry={urllib.parse.quote(ex)}")
                 ce_tot = ((oc.get("filtered") or {}).get("CE") or {}).get("totOI") or 0
                 pe_tot = ((oc.get("filtered") or {}).get("PE") or {}).get("totOI") or 0
-                pcr_oi = pe_tot / ce_tot if ce_tot > 0 else 0
                 s_spot = float((oc.get("records") or {}).get("underlyingValue") or 0)
-                lot_sz = self.lookup_lot_size(scan_sym, ex) or LOT_MAP.get(scan_sym, 50)
+                lot_sz = self.lookup_lot_size(scan_sym, ex)
+                if not (ce_tot > 0 and pe_tot > 0 and s_spot > 0 and lot_sz > 0):
+                    continue
+                pcr_oi = pe_tot / ce_tot
 
-                yrs = 1.0 / 365.0
                 parts = str(ex).split("-")
-                if len(parts) == 3:
-                    m_num = MONTH_MAP.get(parts[1].lower(), 1)
-                    exp_dt = datetime(int(parts[2]), m_num, int(parts[0]), 15, 30, 0, tzinfo=IST)
-                    mins = max(5.0, (exp_dt - now_dt).total_seconds() / 60.0)
-                    yrs = mins / (365.0 * 24.0 * 60.0)
+                if len(parts) != 3 or parts[1].lower() not in MONTH_MAP:
+                    continue
+                m_num = MONTH_MAP[parts[1].lower()]
+                exp_dt = datetime(int(parts[2]), m_num, int(parts[0]), 15, 30, 0, tzinfo=IST)
+                mins = max(5.0, (exp_dt - now_dt).total_seconds() / 60.0)
+                yrs = mins / (365.0 * 24.0 * 60.0)
 
                 rows_s = (oc.get("filtered") or {}).get("data") or []
                 atm_row = min(rows_s, key=lambda r: abs(float(r.get("strikePrice") or 0) - s_spot)) if (rows_s and s_spot > 0) else {}
@@ -1590,8 +1592,13 @@ class NseCurlClient:
                 atm_ce = atm_row.get("CE") or {}
                 atm_pe = atm_row.get("PE") or {}
                 c_lp, p_lp = float(atm_ce.get("lastPrice") or 0), float(atm_pe.get("lastPrice") or 0)
-                s_eff = (atm_k + c_lp - p_lp) if (c_lp > 0 and p_lp > 0) else s_spot
-                atm_iv = _solve_atm_iv("CE", c_lp, s_eff, atm_k, yrs, fallback=max(float(atm_ce.get("impliedVolatility") or 14) / 100.0, 0.10))
+                if not (c_lp > 0 and p_lp > 0 and atm_k > 0):
+                    continue
+                s_eff = atm_k + c_lp - p_lp
+                quoted_iv = float(atm_ce.get("impliedVolatility") or atm_pe.get("impliedVolatility") or 0) / 100.0
+                atm_iv = _solve_atm_iv("CE", c_lp, s_eff, atm_k, yrs, fallback=quoted_iv)
+                if not (s_eff > 0 and math.isfinite(atm_iv) and atm_iv > 0):
+                    continue
 
                 ce_chg, pe_chg, net_gex = 0.0, 0.0, 0.0
                 sqrt_t = math.sqrt(yrs)

@@ -26,7 +26,8 @@ def main():
     client = NseCurlClient()
     bundle = client.fetch_bundle(cfg["symbol"], cfg["assetType"], cfg["expiryMode"], cfg["scanSymbols"])
     # Only market data and instrument selection go into Node. No journal or secrets.
-    payload = {"bundle": bundle, "symbol": cfg["symbol"], "expiryMode": cfg["expiryMode"]}
+    payload = {"bundle": bundle, "symbol": cfg["symbol"], "expiryMode": cfg["expiryMode"],
+               "lotSizeOverride": cfg.get("lotSizeOverride")}
     subprocess.run(
         ["node", str(Path(__file__).with_name("checks") / "snapshot.js")],
         input=json.dumps(payload, allow_nan=False).encode(),

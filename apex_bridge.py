@@ -17,7 +17,8 @@ def http_json(url: str, data: dict, timeout: float = 35.0, retries: int = 3) -> 
             if not isinstance(result, dict) or result.get("ok") is not True:
                 error = result.get("error") if isinstance(result, dict) else None
                 if error in ("Unauthorized: invalid token", "Lock busy, skipped tick",
-                             "Stale or future NSE tick", "Incomplete option chain, expiry or NSE timestamp"):
+                             "Stale or future NSE tick", "Incomplete option chain, expiry or NSE timestamp",
+                             "Missing contract lot size. Check NSE lot data or set Lot Size Override."):
                     raise RuntimeError(error)
                 raise RuntimeError("Apps Script rejected the request or returned an invalid response")
             return result

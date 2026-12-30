@@ -25,12 +25,26 @@ const spot = Number(records.underlyingValue);
 const atmIndex = gas.findClosestIndex_(filtered.data.map(r => r.strikePrice), spot);
 const atm = filtered.data[atmIndex];
 const forward = atm.strikePrice + Number(atm.CE.lastPrice) - Number(atm.PE.lastPrice);
-const iv = Number(atm.CE.impliedVolatility) || Number(atm.PE.impliedVolatility);
 const years = gas.computeTimeToExpiry_(b.expiry, records.timestamp).years;
-assert.ok(years > 0 && forward > 0 && iv > 0 && b.lotSize > 0);
+const iv = gas.atmVolatilities_(atm.CE, atm.PE, forward, atm.strikePrice, years, 0);
+const lot = gas.resolveLotSize_(b.symbol, input.lotSizeOverride, b.lotSize);
+assert.ok(years > 0 && forward > 0 && iv.ce > 0 && iv.pe > 0 && lot > 0);
+assert.equal(gas.extractFutures_(b.futures, spot, lot).lotSize, lot);
+let unavailable = 0;
 const ladder = filtered.data.map(row => {
-  const leg = side => gas.analyzeLeg_(row[side], side, row.strikePrice, spot, forward, years, 0,
-    b.lotSize, null, iv, null, b.greekLookup[row.strikePrice + '_' + side]);
+  const leg = side => {
+    const raw = row[side];
+    const result = gas.analyzeLeg_(raw, side, row.strikePrice, spot, forward, years, 0,
+      lot, null, iv[side.toLowerCase()], null, b.greekLookup[row.strikePrice + '_' + side]);
+    const bid = Number(raw?.buyPrice1), ask = Number(raw?.sellPrice1);
+    if (bid > 0 && ask >= bid) {
+      assert.ok(Math.abs(result.spreadPct - 200 * (ask - bid) / (ask + bid)) < 1e-9);
+    } else {
+      assert.equal(result.spreadPct, null);
+      unavailable++;
+    }
+    return result;
+  };
   const ce = leg('CE'), pe = leg('PE');
   assert.ok(Number.isFinite(ce.gexCr) && Number.isFinite(pe.gexCr));
   assert.ok(ce.delta >= 0 && pe.delta <= 0);
@@ -41,4 +55,5 @@ const chart = gas.buildGexLadderMatrix_(levels, {spot, atmStrike: atm.strikePric
 assert.equal(chart.rows.length, 21);
 assert.ok(chart.rows.every(row => row.length === 5));
 console.log(b.symbol, records.timestamp, market.marketStatus, ladder.length, 'strikes verified.',
+  unavailable, 'unavailable spreads.', b.scanSummaries.length, 'related indices.',
   'Current session:', current.error || current.skipped || 'accepted');

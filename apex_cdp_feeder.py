@@ -748,23 +748,25 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       const oc = await fetchJson('/api/option-chain-v3?type=Indices&symbol=' + encodeURIComponent(sym) + '&expiry=' + encodeURIComponent(ex));
       const ceTot = (oc.filtered && oc.filtered.CE && oc.filtered.CE.totOI) || 0;
       const peTot = (oc.filtered && oc.filtered.PE && oc.filtered.PE.totOI) || 0;
-      const pcrOi = ceTot > 0 ? peTot / ceTot : 0;
       const sSpot = Number((oc.records && oc.records.underlyingValue) || 0);
-      const lotSz = lotMap[sym] || 50;
+      const lotSz = lotMap[sym];
+      if (!(ceTot > 0 && peTot > 0 && sSpot > 0 && lotSz > 0)) continue;
+      const pcrOi = peTot / ceTot;
       const expParts = String(ex).split('-');
       const months = {{ jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 }};
-      let yrs = 1 / 365;
-      if (expParts.length === 3) {{
-        const expUtc = Date.UTC(parseInt(expParts[2], 10), months[expParts[1].toLowerCase()] || 0, parseInt(expParts[0], 10), 15, 30, 0) - 5.5 * 3600000;
-        yrs = Math.max(5, (expUtc - Date.now()) / 60000) / (365 * 24 * 60);
-      }}
+      if (expParts.length !== 3 || months[expParts[1].toLowerCase()] == null) continue;
+      const expUtc = Date.UTC(Number(expParts[2]), months[expParts[1].toLowerCase()], Number(expParts[0]), 15, 30, 0) - 5.5 * 3600000;
+      const yrs = Math.max(5, (expUtc - Date.now()) / 60000) / (365 * 24 * 60);
       const rowsS = (oc.filtered && oc.filtered.data) || [];
       let atmRow = {{}}, bestKDiff = Infinity;
       rowsS.forEach((r) => {{ const d = Math.abs(Number(r.strikePrice || 0) - sSpot); if (d < bestKDiff) {{ bestKDiff = d; atmRow = r; }} }});
       const atmK = Number(atmRow.strikePrice || sSpot || 0);
       const cLp = Number((atmRow.CE && atmRow.CE.lastPrice) || 0), pLp = Number((atmRow.PE && atmRow.PE.lastPrice) || 0);
-      const sEff = (cLp > 0 && pLp > 0) ? (atmK + cLp - pLp) : sSpot;
-      const atmIv = solveAtmIv('CE', cLp, sEff, atmK, yrs, Math.max(Number((atmRow.CE && atmRow.CE.impliedVolatility) || 14) / 100, 0.10));
+      if (!(cLp > 0 && pLp > 0 && atmK > 0)) continue;
+      const sEff = atmK + cLp - pLp;
+      const quotedIv = Number(atmRow.CE.impliedVolatility || atmRow.PE.impliedVolatility || 0) / 100;
+      const atmIv = solveAtmIv('CE', cLp, sEff, atmK, yrs, quotedIv);
+      if (!(sEff > 0 && Number.isFinite(atmIv) && atmIv > 0)) continue;
 
       let ceChg = 0, peChg = 0, netGex = 0;
       const st = Math.sqrt(yrs);

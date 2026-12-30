@@ -1506,6 +1506,7 @@ function bridgeRead_(action) {
       symbol: cfg.symbol,
       assetType: cfg.assetType,
       expiryMode: cfg.expiryMode,
+      lotSizeOverride: cfg.lotSizeOverride,
       scanSymbols: cfg.scanSymbols,
       intervalSec: cfg.intervalSec,
       futIndex: FUT_INDEX_MAP[cfg.symbol] || '',
@@ -2055,6 +2056,9 @@ function validateSnapshot_(payload, cfg, now, prev, eodWindow) {
       return { ok: true, skipped: tickMs === previousMs ? 'Duplicate NSE tick' : 'Out-of-order NSE tick', cycle: prev.cycle };
     }
   }
+  if (!resolveLotSize_(symbol, cfg.lotSizeOverride, payload.lotSize)) {
+    return { ok: false, error: 'Missing contract lot size. Check NSE lot data or set Lot Size Override.' };
+  }
   return { ok: true };
 }
 
@@ -2096,9 +2100,8 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const spot = Number(records.underlyingValue) || extractSpotFromRows_(rowsRaw);
   const nseTimestamp = String(records.timestamp);
 
-  // Futures parsing (earliest expiry sorted first + fo_mktlots / futures / symbol lot fallback)
-  const explicitLot = Number(payload.lotSize) || 0;
-  const futObj = extractFutures_(payload.futures, spot, symbol, cfg.lotSizeOverride, props, explicitLot);
+  const lotSize = resolveLotSize_(symbol, cfg.lotSizeOverride, payload.lotSize);
+  const futObj = extractFutures_(payload.futures, spot, lotSize);
 
   // India VIX & Constituent/Market Breadth
   const indicesInfo = extractIndicesInfo_(payload.allIndices, payload.constituents);
@@ -2129,7 +2132,8 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const atmRow = sortedRows[atmIdx] || {};
   const atmCe = atmRow.CE || {};
   const atmPe = atmRow.PE || {};
-  const atmStraddle = (Number(atmCe.lastPrice) || 0) + (Number(atmPe.lastPrice) || 0);
+  const atmStraddle = atmCe.lastPrice > 0 && atmPe.lastPrice > 0
+    ? Number(atmCe.lastPrice) + Number(atmPe.lastPrice) : 0;
   const syntheticSpot =
     atmCe.lastPrice > 0 && atmPe.lastPrice > 0 ? atmStrike + Number(atmCe.lastPrice) - Number(atmPe.lastPrice) : spot;
 
@@ -2150,7 +2154,6 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   // Use exact option-parity synthetic forward for this expiry (NEVER far-month futures!)
   // With synthetic forward F = K + CE - PE, Black-76 uses r = 0 so ATM Delta = ~0.50 accurately!
   const S_eff = syntheticSpot > 0 && Math.abs(syntheticSpot - spot) <= spot * 0.015 ? syntheticSpot : spot;
-  const lotSize = futObj.lotSize;
   const rRate = S_eff === syntheticSpot ? 0 : cfg.riskFreeRate;
 
   const hasTotalOi = (side) => side && side.totOI != null && side.totOI !== '' && Number.isFinite(Number(side.totOI));
@@ -2166,11 +2169,8 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   let callChgWall = { strike: 0, chgOi: -Infinity };
   let putChgWall = { strike: 0, chgOi: -Infinity };
 
-  const atmMidCe = atmCe.buyPrice1 > 0 && atmCe.sellPrice1 > 0 ? (Number(atmCe.buyPrice1) + Number(atmCe.sellPrice1)) / 2 : Number(atmCe.lastPrice) || 0;
-  const atmMidPe = atmPe.buyPrice1 > 0 && atmPe.sellPrice1 > 0 ? (Number(atmPe.buyPrice1) + Number(atmPe.sellPrice1)) / 2 : Number(atmPe.lastPrice) || 0;
-  const nseAtmIv = Number(atmCe.impliedVolatility) || Number(atmPe.impliedVolatility) || indicesInfo.vix.last || 14;
-  const fallbackCeIv = atmMidCe > 0 ? solveImpliedVol_('CE', atmMidCe, S_eff, atmStrike, tte.years, rRate, nseAtmIv) : nseAtmIv;
-  const fallbackPeIv = atmMidPe > 0 ? solveImpliedVol_('PE', atmMidPe, S_eff, atmStrike, tte.years, rRate, fallbackCeIv) : fallbackCeIv;
+  const atmIv = atmVolatilities_(atmCe, atmPe, S_eff, atmStrike, tte.years, rRate);
+  const fallbackCeIv = atmIv.ce, fallbackPeIv = atmIv.pe;
 
   const spurtTags = (oiSpurts && oiSpurts.strikeTags) || {};
   const enriched = sortedRows.map((row) => {
@@ -2269,7 +2269,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   // Distinct-tick + 30s + 5m + 15m aggregate deltas (skip pre-open stale Fut=0 & Straddle=0 chain)
   const nowMs = Date.now();
   const hasMappedFut = Boolean(FUT_INDEX_MAP[symbol]);
-  const isValidLiveChain = spot > 0 && atmStraddle > 0 && (!hasMappedFut || futObj.ltp > 0);
+  const isValidLiveChain = spot > 0 && atmStraddle > 0 && avgAtmIv > 0 && (!hasMappedFut || futObj.ltp > 0);
   const isFreshNseTick = isValidLiveChain && (!prevSnap || !prevSnap.nseTimestamp || prevSnap.nseTimestamp !== nseTimestamp);
   let dayOpenSpot = chartMetrics && chartMetrics.sessionOpen > 0 ? Number(chartMetrics.sessionOpen) : 0;
   if (!dayOpenSpot) {
@@ -2563,17 +2563,37 @@ function bsmPrice_(side, S, K, T, r, sigma) {
   return side === 'CE' ? S * normCdf_(d1) - K * disc * normCdf_(d2) : K * disc * normCdf_(-d2) - S * normCdf_(-d1);
 }
 
+// A missing or crossed book has no tradable spread. Last trades can still inform IV.
+function quoteMetrics_(leg) {
+  const bid = Number(leg.buyPrice1), ask = Number(leg.sellPrice1);
+  if (bid > 0 && ask >= bid && Number.isFinite(ask)) {
+    const mid = (bid + ask) / 2;
+    return { mid, spreadPct: (ask - bid) / mid * 100 };
+  }
+  return { mid: Number(leg.lastPrice) || 0, spreadPct: null };
+}
+
+function atmVolatilities_(ce, pe, forward, strike, years, rate) {
+  const solve = (side, leg) => {
+    const iv = Number(leg.impliedVolatility);
+    return solveImpliedVol_(side, quoteMetrics_(leg).mid, forward, strike, years, rate,
+      Number.isFinite(iv) && iv > 0 ? iv : 0);
+  };
+  const call = solve('CE', ce), put = solve('PE', pe);
+  return { ce: call || put, pe: put || call };
+}
+
 function solveImpliedVol_(side, marketPrice, S, K, T, r, fallbackIv) {
   if (!marketPrice || marketPrice <= 0 || !S || !K || !T) return fallbackIv || 0;
   const discK = K * Math.exp(-r * T);
   const intrinsic = side === 'CE' ? Math.max(0, S - discK) : Math.max(0, discK - S);
-  if (marketPrice <= intrinsic + 0.25) return fallbackIv || 14;
+  if (marketPrice <= intrinsic + 0.25) return fallbackIv || 0;
 
   let lo = 0.02;
   let hi = 2.0;
   const pLo = bsmPrice_(side, S, K, T, r, lo);
   const pHi = bsmPrice_(side, S, K, T, r, hi);
-  if (marketPrice < pLo || marketPrice > pHi) return fallbackIv || 14;
+  if (marketPrice < pLo || marketPrice > pHi) return fallbackIv || 0;
 
   for (let i = 0; i < 14; i++) {
     const mid = 0.5 * (lo + hi);
@@ -2651,7 +2671,7 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
       askQty: 0,
       totBuyQty: 0,
       totSellQty: 0,
-      spreadPct: 99,
+      spreadPct: null,
       volOiRatio: 0,
       obImbalance: 1,
       delta: 0,
@@ -2685,7 +2705,7 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
   const totBuyQty = Number(leg.totalBuyQuantity) || 0;
   const totSellQty = Number(leg.totalSellQuantity) || 0;
 
-  const mid = bid > 0 && ask > 0 ? (bid + ask) / 2 : ltp;
+  const { mid, spreadPct } = quoteMetrics_(leg);
   const discK = strike * Math.exp(-rRate * T);
   const intrinsic = side === 'CE' ? Math.max(0, S_eff - discK) : Math.max(0, discK - S_eff);
   const nearMoneyBand = S_eff > 0 && Math.abs(strike - S_eff) / S_eff <= 0.025;
@@ -2703,7 +2723,6 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
   const vanna = exGreek ? Number(exGreek.vanna) || 0 : 0;
   const charm = exGreek ? Number(exGreek.charm) || 0 : 0;
   const spurtType = spurtTag ? String(spurtTag.type || '') : '';
-  const spreadPct = mid > 0 && ask >= bid && bid > 0 ? ((ask - bid) / mid) * 100 : ltp > 0 ? 5.0 : 99;
   const volOiRatio = oi > 0 ? vol / oi : 0;
   const obImbalance = totSellQty > 0 ? totBuyQty / totSellQty : 1;
 
@@ -2755,8 +2774,8 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
   score += clamp_((obImbalance - 1.0) * 10, -8, 10);
   score += clamp_(Math.min(volOiRatio, 30) * 0.35, 0, 10);
   if (d30Ltp > 0) score += clamp_(d30Ltp * 0.8, 0, 6);
-  if (spreadPct <= 0.6) score += 5;
-  else if (spreadPct > 2.0) score -= 14;
+  if (spreadPct == null || spreadPct > 2.0) score -= 14;
+  else if (spreadPct <= 0.6) score += 5;
   if (ltp < 8) score -= 14;
 
   return {
@@ -3140,8 +3159,7 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
     nearSlice.forEach((row) => {
       const leg = side === 'CE' ? row.ce : row.pe;
       const absDelta = Math.abs(leg.delta);
-      if (leg.ltp < 5) return;
-      if (absDelta > 0 && (absDelta < minD || absDelta > maxD)) return;
+      if (leg.ltp < 5 || leg.spreadPct == null || !(absDelta > 0 && absDelta >= minD && absDelta <= maxD)) return;
 
       let pickScore = leg.buyerScore - penalty;
       if (leg.spreadPct <= cfg.maxSpreadPct) pickScore += 8;
@@ -3170,7 +3188,7 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
         gammaThetaRatio: leg.gammaThetaRatio,
         d30Ltp: leg.d30Ltp,
         volOiRatio: leg.volOiRatio,
-        lotCost: (leg.ask > 0 ? leg.ask : leg.ltp) * lotSize,
+        lotCost: leg.ask * lotSize,
         score: clamp_(Math.round(pickScore), 0, 100),
         regime: leg.regime,
       });
@@ -3552,7 +3570,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
           nowMs - (lastExitObj.tsMs || 0) < 2700000 &&
           lastExitObj.exitBid > 0
         ) {
-          const askPx = c.ask > 0 ? c.ask : c.ltp;
+          const askPx = c.ask;
           const brokePrevBest =
             side === 'CE'
               ? state.spot >= (lastExitObj.bestSpot || 0) + 10 * spotScale
@@ -3563,8 +3581,8 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       });
     if (slopeOk && notOverextended && wallClear && best) {
       props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
-      const entryAsk = best.ask > 0 ? best.ask : best.ltp;
-      const initBid = best.bid > 0 ? best.bid : entryAsk;
+      const entryAsk = best.ask;
+      const initBid = best.bid;
       const nextRow = Math.max(4, paperSh.getLastRow() + 1);
       const tradeId = 'T-' + String(nextRow - 3).padStart(3, '0');
       const newPos = {
@@ -3715,7 +3733,7 @@ function renderTerminalSheet_(ctx) {
     for (let i = 0; i < 3; i++) {
       const p = arr[i];
       if (!p) {
-        pickRows.push([sideLabel, '#' + (i + 1), '--', 0, '--', 0, 0, 0, 0, 0, 0, 0, 0, 'NO LIQUID CANDIDATE']);
+        pickRows.push([sideLabel, '#' + (i + 1), ...new Array(11).fill(''), 'NO LIQUID CANDIDATE']);
       } else {
         pickRows.push([
           sideLabel,
@@ -3838,13 +3856,13 @@ function renderChainSheet_(ctx) {
       row.ce.regime,
       row.ce.buyerScore,
       Number(row.ce.d30Ltp.toFixed(2)),
-      Number(row.ce.spreadPct.toFixed(2)),
+      row.ce.spreadPct == null ? 'N/A' : Number(row.ce.spreadPct.toFixed(2)),
       row.ce.bidQty + '/' + row.ce.askQty,
       Number(row.ce.gammaThetaRatio.toFixed(1)),
       Number(row.ce.thetaDay.toFixed(1)),
       Number(row.ce.gamma.toFixed(5)),
       Number(row.ce.delta.toFixed(2)),
-      Number(row.ce.iv.toFixed(1)),
+      row.ce.iv > 0 ? Number(row.ce.iv.toFixed(1)) : 'N/A',
       Number(row.ce.volOiRatio.toFixed(1)),
       row.ce.vol,
       row.ce.chgOi,
@@ -3862,13 +3880,13 @@ function renderChainSheet_(ctx) {
       row.pe.chgOi,
       row.pe.vol,
       Number(row.pe.volOiRatio.toFixed(1)),
-      Number(row.pe.iv.toFixed(1)),
+      row.pe.iv > 0 ? Number(row.pe.iv.toFixed(1)) : 'N/A',
       Number(row.pe.delta.toFixed(2)),
       Number(row.pe.gamma.toFixed(5)),
       Number(row.pe.thetaDay.toFixed(1)),
       Number(row.pe.gammaThetaRatio.toFixed(1)),
       row.pe.bidQty + '/' + row.pe.askQty,
-      Number(row.pe.spreadPct.toFixed(2)),
+      row.pe.spreadPct == null ? 'N/A' : Number(row.pe.spreadPct.toFixed(2)),
       Number(row.pe.d30Ltp.toFixed(2)),
       row.pe.buyerScore,
       row.pe.regime,
@@ -3906,10 +3924,10 @@ function renderRadarSheet_(ctx) {
   const end = Math.min(ctx.enriched.length - 1, ctx.atmIdx + 8);
   for (let i = start; i <= end; i++) {
     const r = ctx.enriched[i];
-    if (r.ce.ltp >= 8 && Math.abs(r.ce.delta) >= 0.10 && Math.abs(r.ce.delta) <= 0.86) {
+    if (r.ce.spreadPct != null && r.ce.ltp >= 8 && Math.abs(r.ce.delta) >= 0.10 && Math.abs(r.ce.delta) <= 0.86) {
       opps.push({ side: 'CE', strike: r.strike, leg: r.ce });
     }
-    if (r.pe.ltp >= 8 && Math.abs(r.pe.delta) >= 0.10 && Math.abs(r.pe.delta) <= 0.86) {
+    if (r.pe.spreadPct != null && r.pe.ltp >= 8 && Math.abs(r.pe.delta) >= 0.10 && Math.abs(r.pe.delta) <= 0.86) {
       opps.push({ side: 'PE', strike: r.strike, leg: r.pe });
     }
   }
@@ -3928,7 +3946,7 @@ function renderRadarSheet_(ctx) {
     Number(o.leg.d30Ltp.toFixed(2)),
     o.leg.buyerScore + '/100 | ' + o.leg.regime + ' | Vol/OI ' + o.leg.volOiRatio.toFixed(1) + 'x',
   ]);
-  while (top12.length < 12) top12.push(['--', '--', 0, 0, 0, 0, 0, 0, 0, 0, 0, '--']);
+  while (top12.length < 12) top12.push(new Array(12).fill(''));
   sh.getRange(4, 1, 12, 12).setValues(top12).setFontSize(9);
 
   // 2. Multi-Index Live Scanner (rows 19-26)
@@ -3943,7 +3961,7 @@ function renderRadarSheet_(ctx) {
     const scan = scanMap[mappedSym];
     const pcrStr = scan ? Number(scan.pcrOi || 0).toFixed(2) : mappedSym === ctx.symbol ? ctx.pcrOi.toFixed(2) : '--';
     const gexStr = scan ? Number(scan.netGex || 0).toFixed(1) + 'Cr' : mappedSym === ctx.symbol ? ctx.totalNetGex.toFixed(1) + 'Cr' : '--';
-    const bias = scan ? scan.verdict : mappedSym === ctx.symbol ? ctx.conviction.verdict : idxObj.percentChange >= 0 ? 'BULLISH' : 'BEARISH';
+    const bias = scan ? scan.verdict : mappedSym === ctx.symbol ? ctx.conviction.verdict : '--';
     return [
       idxObj.index,
       Number(idxObj.last.toFixed(1)),
@@ -4248,8 +4266,13 @@ function extractSpotFromRows_(rows) {
   return 0;
 }
 
-function extractFutures_(futPayload, spot, symbol, lotOverride, props, explicitLotSize) {
-  let lotSize = lotOverride > 0 ? lotOverride : (explicitLotSize > 0 ? explicitLotSize : DEFAULT_LOT_SIZES[symbol] || 1);
+function resolveLotSize_(symbol, override, exchangeSize) {
+  // Volume per trade varies with order size and cannot identify a contract lot.
+  return [override, exchangeSize, DEFAULT_LOT_SIZES[symbol]].map(Number)
+    .find((n) => Number.isSafeInteger(n) && n > 0) || 0;
+}
+
+function extractFutures_(futPayload, spot, lotSize) {
   const out = { ltp: 0, change: 0, pChange: 0, oi: 0, volume: 0, basis: 0, lotSize: lotSize, contract: '--', vsOpen: 0, dayRangePos: 50 };
   if (!futPayload || !futPayload.data || !futPayload.data.length) return out;
 
@@ -4274,10 +4297,6 @@ function extractFutures_(futPayload, spot, symbol, lotOverride, props, explicitL
   out.vsOpen = fOpen > 0 && out.ltp > 0 ? out.ltp - fOpen : 0;
   out.dayRangePos = fHigh > fLow && out.ltp > 0 ? ((out.ltp - fLow) / (fHigh - fLow)) * 100 : 50;
 
-  if (lotOverride <= 0 && (!explicitLotSize || explicitLotSize <= 0) && Number(d0.noOfTrades) > 0 && out.volume > 0) {
-    const inferred = Math.round(out.volume / Number(d0.noOfTrades));
-    if (inferred >= 5 && inferred <= 5000) out.lotSize = inferred;
-  }
   return out;
 }
 
