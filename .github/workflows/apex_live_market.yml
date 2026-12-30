@@ -28,6 +28,9 @@ on:
           - test_once_force
           - stream_market_hours
 
+permissions:
+  contents: read
+
 jobs:
   apex-live-stream:
     runs-on: ubuntu-latest
@@ -35,13 +38,11 @@ jobs:
     concurrency:
       group: apex-live-stream
       cancel-in-progress: false
-    env:
-      APEX_WEBAPP_URL: ${{ secrets.APEX_WEBAPP_URL }}
-      APEX_TOKEN: ${{ secrets.APEX_TOKEN }}
-      APEX_PROXY_URL: ${{ secrets.APEX_PROXY_URL }}
     steps:
       - name: Checkout APEX Terminal
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -55,12 +56,22 @@ jobs:
 
       - name: Run Smoke Test (Zero-Write NSE curl_cffi Check)
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke_test'
+        env:
+          APEX_PROXY_URL: ${{ secrets.APEX_PROXY_URL }}
         run: python -u apex_curl_cffi_feeder.py --smoke-test
 
       - name: Run Forced Single Push (workflow_dispatch)
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'test_once_force'
+        env:
+          APEX_WEBAPP_URL: ${{ secrets.APEX_WEBAPP_URL }}
+          APEX_TOKEN: ${{ secrets.APEX_TOKEN }}
+          APEX_PROXY_URL: ${{ secrets.APEX_PROXY_URL }}
         run: python -u apex_curl_cffi_feeder.py --once --force
 
-      - name: Run Auto-Session Live Stream (08:40-12:25 AM Handoff / 12:05-15:33 EOD Auto-OFF)
+      - name: Run Auto-Session Live Stream (08:40-12:25 midday handoff / 12:05-15:33 EOD Auto-OFF)
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'stream_market_hours')
+        env:
+          APEX_WEBAPP_URL: ${{ secrets.APEX_WEBAPP_URL }}
+          APEX_TOKEN: ${{ secrets.APEX_TOKEN }}
+          APEX_PROXY_URL: ${{ secrets.APEX_PROXY_URL }}
         run: python -u apex_curl_cffi_feeder.py --until-ist auto --max-minutes 225 --exit-when-closed
