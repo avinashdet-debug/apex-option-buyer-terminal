@@ -9,8 +9,7 @@
  *      Gamma/Theta Efficiency, Dealer Net GEX, Gamma Flip, Max Pain, 30s/1m/5m
  *      velocities, Short-Covering Squeezes, Orderbook Imbalance, and 6-Pillar
  *      Composite Option Buyer Conviction Scores (CE vs PE).
- *   3. Maintains live 6-tab terminal: TERMINAL, OPTION_CHAIN, BUYER_RADAR,
- *      FLOW_TAPE, PAPER_TRADES, CONFIG + Live Interactive HTML Sidebar.
+ *   3. Sheet views, paper journal, session archive, performance report and sidebar.
  * ============================================================================
  */
 
@@ -21,6 +20,7 @@ const SHEET_NAMES = {
   TAPE: 'FLOW_TAPE',
   PAPER: 'PAPER_TRADES',
   LEARN: 'DAILY_LEARN',
+  PERF: 'PERFORMANCE',
   CONFIG: 'CONFIG',
 };
 
@@ -51,7 +51,12 @@ const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
 // Allow a full session at the minimum 10 s interval, including the closing tick.
 const MAX_TAPE_ROWS = 2400;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
-const TERMINAL_COL_WIDTHS = [225, 122, 88, 82, 95, 102, 84, 152, 98, 84, 114, 108, 92, 172];
+const BUILD_ID = '2026.12.31-r1';
+const TERMINAL_COL_WIDTHS = [161, 107, 79, 75, 92, 90, 78, 122, 88, 94, 97, 101, 81, 138];
+const PAPER_TITLE = 'APEX   /   PAPER JOURNAL     •     Entry at ask, exit at bid     •     Trailing, reversal, time and loss limits     •     Before costs';
+const PERF_TITLE = 'APEX   /   PAPER PERFORMANCE';
+const GEX_COLORS = ['#f05252', '#10b981', '#fbbf24'];
+const GEX_KEY = 'Negative  /  red     •     Positive  /  green     •     ATM  /  gold     •     Signed values in BUYER_RADAR';
 const RADAR_COL_WIDTHS = [165, 82, 88, 86, 88, 86, 86, 98, 88, 90, 168, 240];
 
 const DEFAULT_LOT_SIZES = {
@@ -184,6 +189,7 @@ function resetPaperJournal() {
     }
   } catch (e) {}
   SpreadsheetApp.flush();
+  refreshPerformance_(ss);
   return { ok: true, cleared: true };
 }
 
@@ -208,7 +214,7 @@ function buildDailyLearnSheet_(sh) {
     .setFontSize(11);
   const headers = [
     'Session Date', 'Symbol', 'Cycles', 'Spot Open', 'Spot High', 'Spot Low', 'Spot Close',
-    'Range (Pts)', 'Trades', 'Wins', 'Win Rate%', 'Net P&L (Rs)', 'Trade / Loss Attribution',
+    'Range (Pts)', 'Trades', 'Wins', 'Win Rate%', 'Gross P&L', 'Trade / Loss Attribution',
     'Auto-Learning Insight & Next-Day Calibration',
   ];
   sh.getRange(2, 1, 1, headers.length)
@@ -253,7 +259,7 @@ function archiveAndLearnDaySession_(ss, props) {
   let sessionDate = (props && props.getProperty(PROP_KEYS.ACTIVE_SESSION_DAY)) || Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
 
   if (tapeLast >= 3) {
-    const tRows = tapeSh.getRange(3, 1, tapeLast - 2, 23).getValues();
+    const tRows = distinctTicks_(tapeSh.getRange(3, 1, tapeLast - 2, 23).getValues());
     tRows.forEach((r) => {
       const sp = Number(r[4]) || 0;
       if (sp <= 0) return;
@@ -261,12 +267,7 @@ function archiveAndLearnDaySession_(ss, props) {
       if (!spotOpen) {
         spotOpen = sp;
         sym = String(r[3] || sym).toUpperCase();
-        const mDt = String(r[2] || '').match(/(\d{2})-([A-Za-z]{3})-(\d{4})/);
-        if (mDt) {
-          const monMap = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
-          const mm = monMap[mDt[2].toLowerCase()];
-          if (mm) sessionDate = mDt[3] + '-' + mm + '-' + mDt[1];
-        }
+        sessionDate = sessionDate_(r[2]) || sessionDate;
       }
       spotHigh = Math.max(spotHigh, sp);
       spotLow = Math.min(spotLow, sp);
@@ -290,7 +291,8 @@ function archiveAndLearnDaySession_(ss, props) {
       const side = String(r[3] || '');
       const entryT = String(r[1] || '').replace(/^'/, '');
       const rsn = String(r[12] || '');
-      const pnl = Math.round(Number(r[13]) || 0);
+      if (!Number.isFinite(r[13])) throw Error('Missing closed P&L for ' + tid + '. Session preserved.');
+      const pnl = Math.round(r[13]);
       netPnl += pnl;
       if (pnl > 0) {
         wins++;
@@ -311,11 +313,11 @@ function archiveAndLearnDaySession_(ss, props) {
   const wrPct = trades > 0 ? Number(((wins / trades) * 100).toFixed(1)) : 0;
   const chopPct = cycles > 0 ? Math.round((chopCount / cycles) * 100) : 0;
   const insights = [];
-  if (counterTrendLosses > 0) insights.push('Blocked future counter-open dips (+Open PE/+BelowOpen CE)');
-  if (lateDayLosses > 0) insights.push('Late >=14:35 stall caught -> breakout-only late gate');
-  if (stallLosses >= 2) insights.push('Chop/stall filter tightened (+Score threshold)');
-  if (invalidatedLosses > 0) insights.push('Blocked post-flush/Long-GEX extreme bounce chases');
-  if (!insights.length) insights.push(trades ? 'Aligned with intraday trend regime (' + chopPct + '% chop filtered)' : 'No trade triggered (' + chopPct + '% chop)');
+  if (counterTrendLosses) insights.push(counterTrendLosses + ' losses against the closing direction');
+  if (lateDayLosses) insights.push(lateDayLosses + ' losses after 14:35');
+  if (stallLosses) insights.push(stallLosses + ' stalled exits');
+  if (invalidatedLosses) insights.push(invalidatedLosses + ' invalidated setups');
+  insights.push((trades ? 'Closed trades ' + trades : 'No closed trades') + ' · ' + chopPct + '% chop labels');
 
   const rowVals = [
     "'" + sessionDate,
@@ -376,11 +378,17 @@ function archiveAndLearnDaySession_(ss, props) {
 }
 
 function archiveCurrentDayLearning() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const props = PropertiesService.getScriptProperties();
-  const res = archiveAndLearnDaySession_(ss, props);
-  SpreadsheetApp.flush();
-  return res;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const res = archiveAndLearnDaySession_(ss, PropertiesService.getScriptProperties());
+    if (res.ok) refreshPerformance_(ss);
+    SpreadsheetApp.flush();
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function startFreshDaySession_(targetYmd) {
@@ -394,7 +402,8 @@ function startFreshDaySession_(targetYmd) {
     if (!paperSh || !(open.rowIdx >= 4) || paperSh.getRange(open.rowIdx, 1).getValue() !== open.tradeId) {
       throw new Error('Open paper position does not match the journal. Session preserved.');
     }
-    const mark = open.lastBid > 0 ? open.lastBid : open.entryAsk;
+    if (!(open.lastBid > 0)) throw new Error('No verified closing mark. Session preserved.');
+    const mark = open.lastBid;
     updatePaperRow_(paperSh, open.rowIdx, mark, open.peakBid || mark, open.ratchetSl || 0,
       open.entryScore || 0, 'CLOSED', 'SESSION RESET (LAST MARK)', (mark - open.entryAsk) * open.lotSize);
   }
@@ -419,22 +428,7 @@ function startFreshDaySession_(targetYmd) {
   }
   const termSh = ss.getSheetByName(SHEET_NAMES.TERMINAL);
   if (termSh) {
-    if (tapeSh) {
-      // Extend existing charts in place without recreating tabs or touching historical values.
-      try {
-        ensureTapeCapacity_(tapeSh);
-        termSh.getCharts().forEach((chart) => {
-          const title = String(chart.getOptions().get('title') || '');
-          if (title.includes('Buyer Conviction Timeline') && chart.getRanges().some((r) => r.getLastRow() < MAX_TAPE_ROWS + 2)) {
-            termSh.updateChart(chart.modify().clearRanges()
-              .addRange(tapeSh.getRange('B2:B' + (MAX_TAPE_ROWS + 2)))
-              .addRange(tapeSh.getRange('R2:S' + (MAX_TAPE_ROWS + 2))).build());
-          } else if (title.includes('Dealer Net Gamma')) {
-            termSh.updateChart(chart.modify().setOption('subtitle', 'Waiting for the first quote').build());
-          }
-        });
-      } catch (err) { Logger.log('Chart rollover warning: ' + err); }
-    }
+    setStatusLine_(termSh, 'PAPER   /   Waiting for the first verified exchange quote', false);
     termSh.getRange('B2').setValue('READY');
     ['D2', 'F2', 'H2', 'J2', 'N2'].forEach((cell) => termSh.getRange(cell).clearContent());
     termSh.getRange('L2').setValue('#0');
@@ -448,31 +442,31 @@ function startFreshDaySession_(targetYmd) {
       ['Market Breadth', '--', 'GIFT Nifty', '--', 'Lot Size / Mins', '--', '--'],
     ]);
     termSh.getRange('I6:N10').setValues([
-      ['CE Conviction', '50 / 100', 'PE Conviction', '50 / 100', 'Bias Edge', 'TIE'],
+      ['CE Conviction', '', 'PE Conviction', '', 'Bias Edge', ''],
       ['Dealer Net GEX', '--', 'Gamma Regime', '--', 'Gamma Flip', '--'],
       ['Call Wall (OI)', '--', 'Put Wall (OI)', '--', 'Max Pain', '--'],
       ['Call Wall (+ChgOI)', '--', 'Put Wall (+ChgOI)', '--', 'Wall Runway', '--'],
       ['Paper Pos', 'FLAT', 'Paper Entry/Bid', '0 / 0', 'Paper MTM', 'Rs 0'],
     ]);
     const resetPillars = [
-      ['1. Short-Covering & Squeeze Fuel', '25%', 50, 50, 'NEUTRAL', 0, 'Waiting for live 09:15 IST snapshot'],
-      ['2. 30s Velocity & Spot/Fut Momentum', '20%', 50, 50, 'NEUTRAL', 0, '--'],
-      ['3. Orderbook Imbalance & Vol Burst', '15%', 50, 50, 'NEUTRAL', 0, '--'],
-      ['4. Dealer GEX & OI Wall Clearance', '15%', 50, 50, 'NEUTRAL', 0, '--'],
-      ['5. IV Skew & Gamma/Theta Efficiency', '15%', 50, 50, 'NEUTRAL', 0, '--'],
-      ['6. Market Breadth & Multi-Index Cue', '10%', 50, 50, 'NEUTRAL', 0, '--'],
+      ['1. Short-Covering & Squeeze Fuel', '25%', '', '', '', '', 'Waiting for live 09:15 IST snapshot'],
+      ['2. 30s Velocity & Spot/Fut Momentum', '20%', '', '', '', '', '--'],
+      ['3. Orderbook Imbalance & Vol Burst', '15%', '', '', '', '', '--'],
+      ['4. Dealer GEX & OI Wall Clearance', '15%', '', '', '', '', '--'],
+      ['5. IV Skew & Gamma/Theta Efficiency', '15%', '', '', '', '', '--'],
+      ['6. Market Breadth & Multi-Index Cue', '10%', '', '', '', '', '--'],
     ];
     termSh.getRange('A14:G19').setValues(resetPillars);
     const emptyPicks = [];
     for (let i = 0; i < 6; i++) {
-      emptyPicks.push([i < 3 ? 'CE' : 'PE', '#' + ((i % 3) + 1), '--', 0, '--', 0, 0, 0, 0, 0, 0, 0, 0, '--']);
+      emptyPicks.push([i < 3 ? 'CE' : 'PE', '#' + ((i % 3) + 1), ...Array(12).fill('')]);
     }
     termSh.getRange('A23:N28').setValues(emptyPicks);
     termSh.getRange('A29:N29').setValue('💼 PAPER ENGINE: FLAT | Contract: -- | Entry: 0 | Bid: 0 | Live MTM: Rs 0');
     const r30 = termSh.getRange('A30:N30');
     if (!termSh.getRange('A30').isPartOfMerge()) r30.merge();
     r30.setWrap(true).setVerticalAlignment('middle').setValue('🔎 LIVE 30s DECODER | Fresh session ready — waiting for 09:15 IST open...\n🧠 DEEP NSE INTEL | D-1 EOD FII/DII baseline & live flows will load on first tick');
-    try { termSh.setRowHeight(30, 40); } catch (rhErr) {}
+    termSh.setRowHeight(30, 72);
   }
   const chainSh = ss.getSheetByName(SHEET_NAMES.CHAIN);
   if (chainSh) {
@@ -483,13 +477,9 @@ function startFreshDaySession_(targetYmd) {
   }
   const radarSh = ss.getSheetByName(SHEET_NAMES.RADAR);
   if (radarSh) {
-    const emptyTop = [];
-    for (let i = 0; i < 12; i++) emptyTop.push(['--', '--', 0, 0, 0, 0, 0, 0, 0, 0, 0, '--']);
-    radarSh.getRange(4, 1, 12, 12).setValues(emptyTop).setFontSize(9);
+    radarSh.getRange(4, 1, 12, 12).clearContent();
     radarSh.getRange(19, 1, 8, 12).clearContent();
-    const zeroChart = [];
-    for (let i = 0; i < 21; i++) zeroChart.push([0, 0, 0, 0, 0, 0, 0]);
-    radarSh.getRange(31, 1, 21, 7).setValues(zeroChart);
+    radarSh.getRange(31, 1, 21, 7).clearContent();
     radarSh.getRange('H29').clearContent();
     radarSh.getRange('H31:L51').clearContent();
     renderRadarSectionD_(radarSh, buildDefaultSectionDRows_(), props, true);
@@ -519,6 +509,10 @@ function startFreshDaySession_(targetYmd) {
   } catch (e) {}
   const sessionYmd = targetYmd ? String(targetYmd) : Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
   props.setProperty(PROP_KEYS.ACTIVE_SESSION_DAY, sessionYmd);
+  if (ss.getSheetByName(SHEET_NAMES.PERF)) {
+    rebuildTimeline_(ss, []);
+    refreshPerformance_(ss);
+  }
   SpreadsheetApp.flush();
   return { ok: true, cleared: true, sessionDay: sessionYmd };
 }
@@ -809,7 +803,7 @@ function buildPaperSheet_(sh) {
   sh.setTabColor('#16a34a');
   sh.getRange('A1:N1')
     .merge()
-    .setValue('💼 LIVE OPTION BUYER PAPER-TRADE JOURNAL & RATCHET ENGINE (ZERO FIXED SL — TRAILING + CONVICTION EXIT)')
+    .setValue(PAPER_TITLE)
     .setBackground('#0f172a')
     .setFontColor('#f8fafc')
     .setFontWeight('bold')
@@ -822,7 +816,7 @@ function buildPaperSheet_(sh) {
     'Win Rate', '0.0%',
     'Realized MTM (Rs)', 0,
     'Open MTM (Rs)', 0,
-    'Net P&L (Rs)', 0,
+    'Gross P&L (Rs)', 0,
   ]]);
   sh.getRange('A2:N2').setBackground('#f1f5f9').setFontWeight('bold').setFontSize(9);
 
@@ -840,7 +834,7 @@ function buildPaperSheet_(sh) {
     'Entry Score',
     'Exit Time / Status',
     'Exit Reason',
-    'Net P&L (Rs)',
+    'Gross P&L (Rs)',
   ];
   sh.getRange(3, 1, 1, headers.length)
     .setValues([headers])
@@ -869,7 +863,7 @@ function buildRadarSheet_(sh) {
   // Section A: Top 12 Individual Strike Opportunities (rows 3-15)
   sh.getRange('A2:L2')
     .merge()
-    .setValue('A. TOP 12 STRIKE OPPORTUNITIES RANKED BY OPTION BUYER COMPOSITE EDGE')
+    .setValue('A. CONTRACT RANKINGS   /   Relative scores only    •    See TERMINAL for paper eligibility')
     .setBackground('#312e81')
     .setFontColor('#ffffff')
     .setFontWeight('bold')
@@ -1123,12 +1117,12 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   sh.getRange('F3:N3').setWrap(true);
   sh.getRange('G14:N19').setWrap(true).setVerticalAlignment('middle');
   const pillarNames = [
-    ['1. Short-Covering & Squeeze Fuel', '25%', 50, 50, 'NEUTRAL', 0, '--'],
-    ['2. 30s Velocity & Spot/Fut Momentum', '20%', 50, 50, 'NEUTRAL', 0, '--'],
-    ['3. Orderbook Imbalance & Vol Burst', '15%', 50, 50, 'NEUTRAL', 0, '--'],
-    ['4. Dealer GEX & OI Wall Clearance', '15%', 50, 50, 'NEUTRAL', 0, '--'],
-    ['5. IV Skew & Gamma/Theta Efficiency', '15%', 50, 50, 'NEUTRAL', 0, '--'],
-    ['6. Market Breadth & Multi-Index Cue', '10%', 50, 50, 'NEUTRAL', 0, '--'],
+    ['1. Short-Covering & Squeeze Fuel', '25%', '', '', '', '', '--'],
+    ['2. 30s Velocity & Spot/Fut Momentum', '20%', '', '', '', '', '--'],
+    ['3. Orderbook Imbalance & Vol Burst', '15%', '', '', '', '', '--'],
+    ['4. Dealer GEX & OI Wall Clearance', '15%', '', '', '', '', '--'],
+    ['5. IV Skew & Gamma/Theta Efficiency', '15%', '', '', '', '', '--'],
+    ['6. Market Breadth & Multi-Index Cue', '10%', '', '', '', '', '--'],
   ];
   for (let i = 0; i < pillarNames.length; i++) {
     sh.getRange(14 + i, 1, 1, 7).setValues([pillarNames[i]]);
@@ -1174,7 +1168,7 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   try { sh.setRowHeight(30, 40); } catch (r30H) {}
   sh.getRange('A21:N29').setBorder(true, true, true, true, true, true, '#cbd5e1', SpreadsheetApp.BorderStyle.SOLID);
 
-  // Screen-fitted widths (total 1618px) so B6, H2 tick, N9 runway & N23:N28 Signal never clip
+  // Keep both chart panels inside the terminal columns at normal zoom.
   TERMINAL_COL_WIDTHS.forEach((w, idx) => sh.setColumnWidth(idx + 1, w));
   sh.getRange('A2:N2').setWrap(true);
   sh.getRange('A6:N10').setWrap(true);
@@ -1185,8 +1179,12 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
     try { sh.setRowHeight(pr, 24); } catch (e) {}
   }
 
-  rebuildTerminalCharts_(sh, radarSh, tapeSh);
-  sh.setFrozenRows(3);
+  styleTerminal_(sh);
+  const ss = sh.getParent();
+  styleJournal_(ss.getSheetByName(SHEET_NAMES.PAPER));
+  renderPerformance_(ss, reportFromSheets_(ss), true);
+  rebuildTimeline_(ss, readRows_(tapeSh,3,23));
+  rebuildTerminalCharts_(sh, radarSh, ss.getSheetByName(SHEET_NAMES.PERF));
 }
 
 function buildGexLadderMatrix_(ascStrikeGex, meta) {
@@ -1259,7 +1257,7 @@ function buildGexLadderMatrix_(ascStrikeGex, meta) {
     if (isFlip && !isAtm) tags.push('⚡FLIP');
     if (isCw) tags.push('[CW]');
     if (isPw) tags.push('[PW]');
-    const label = String(it.strike) + (tags.length ? ' ' + tags.join(' ') : '');
+    const label = (it.gex > 0 ? '+ ' : it.gex < 0 ? '− ' : '') + String(it.strike) + (tags.length ? ' ' + tags.join(' ') : '');
     const shortVal = !isAtm && it.gex < 0 ? it.gex : '';
     const longVal = !isAtm && it.gex > 0 ? it.gex : '';
     const atmVal = isAtm ? it.gex : '';
@@ -1276,13 +1274,12 @@ function buildGexLadderMatrix_(ascStrikeGex, meta) {
   return { rows: rows, subtitle: parts.join('  |  ') };
 }
 
-function rebuildTerminalCharts_(sh, radarSh, tapeSh, gexSubtitle) {
-  sh.getCharts().forEach((c) => sh.removeChart(c));
-  try {
+function rebuildTerminalCharts_(sh, radarSh, perf) {
+    const previous = sh.getCharts().filter(c =>
+      /^(OI & Change-in-OI Wall Profile|⚡ Dealer Net Gamma|Dealer Net Gamma|30s Intraday Buyer Conviction Timeline|Buyer Conviction Timeline)/.test(String(c.getOptions().get('title') || '')));
     const darkBg = '#0f172a';
     const gridCol = '#1e293b';
     const darkLegend = { position: 'top', alignment: 'center', textStyle: { color: '#cbd5e1', fontSize: 10, bold: true } };
-    const subTxt = gexSubtitle || 'Red: Short Γ Trend Fuel  |  Green: Long Γ Pin Wall  |  Gold: ★ ATM Spot';
 
     // 1. Dark Institutional OI & Change-in-OI Wall Profile (Left)
     const oiChart = sh.newChart()
@@ -1304,17 +1301,15 @@ function rebuildTerminalCharts_(sh, radarSh, tapeSh, gexSubtitle) {
       .setOption('width', 660)
       .setOption('height', 350)
       .build();
-    sh.insertChart(oiChart);
 
     // 2. Upgraded SpotGamma-Style Dealer Net Gamma Exposure Chart (Right)
     const gexChart = sh.newChart()
       .setChartType(Charts.ChartType.BAR)
-      .addRange(radarSh.getRange('H30:H51'))
-      .addRange(radarSh.getRange('I30:K51'))
+      .addRange(radarSh.getRange('H30:K51'))
       .setNumHeaders(1)
-      .setOption('title', '⚡ Dealer Net Gamma Exposure (GEX ₹ Cr / 1% Move)')
+      .setOption('title', '⚡ Dealer Net Gamma Estimate (GEX ₹ Cr / 1% Move)')
       .setOption('titleTextStyle', { color: '#f8fafc', fontSize: 12, bold: true })
-      .setOption('subtitle', subTxt)
+      .setOption('subtitle', GEX_KEY)
       .setOption('subtitleTextStyle', { color: '#38bdf8', fontSize: 9, bold: true })
       .setOption('backgroundColor', darkBg)
       .setOption('chartArea', { left: '22%', top: '20%', width: '74%', height: '68%', backgroundColor: darkBg })
@@ -1322,11 +1317,7 @@ function rebuildTerminalCharts_(sh, radarSh, tapeSh, gexSubtitle) {
       .setOption('isStacked', true)
       .setOption('bar', { groupWidth: '74%' })
       .setOption('dataOpacity', 0.96)
-      .setOption('series', {
-        0: { color: '#ef4444', targetAxisIndex: 0 },
-        1: { color: '#10b981', targetAxisIndex: 0 },
-        2: { color: '#f59e0b', targetAxisIndex: 0 },
-      })
+      .setOption('colors', GEX_COLORS)
       .setOption('hAxis', {
         viewWindowMode: 'pretty',
         format: '#,##0',
@@ -1339,43 +1330,313 @@ function rebuildTerminalCharts_(sh, radarSh, tapeSh, gexSubtitle) {
         textStyle: { color: '#f1f5f9', fontSize: 9, bold: true },
         gridlines: { color: 'transparent' },
       })
-      .setPosition(31, 9, 0, 0)
-      .setOption('width', 630)
+      .setPosition(31, 8, 0, 0)
+      .setOption('width', 716)
       .setOption('height', 350)
       .build();
-    sh.insertChart(gexChart);
 
     // 3. Dark Institutional 30s Buyer Conviction Timeline (Bottom)
-    ensureTapeCapacity_(tapeSh);
     const tapeChart = sh.newChart()
       .setChartType(Charts.ChartType.LINE)
-      .addRange(tapeSh.getRange('B2:B' + (MAX_TAPE_ROWS + 2)))
-      .addRange(tapeSh.getRange('R2:S' + (MAX_TAPE_ROWS + 2)))
+      .addRange(perf.getRange('K2:M' + (MAX_TAPE_ROWS + 2)))
       .setNumHeaders(1)
-      .setOption('title', '30s Intraday Buyer Conviction Timeline (CE Score vs PE Score)')
+      .setOption('title', 'Buyer Conviction Timeline   /   Exchange time IST')
       .setOption('titleTextStyle', { color: '#f8fafc', fontSize: 12, bold: true })
-      .setOption('subtitle', 'Entry Zone ≥ 75–84  |  Green = CE Buyer Score  |  Red = PE Buyer Score')
+      .setOption('subtitle', 'Distinct NSE observations   •   Green = calls   /   Red = puts   •   Paper thresholds vary with market conditions')
       .setOption('subtitleTextStyle', { color: '#94a3b8', fontSize: 9 })
       .setOption('backgroundColor', darkBg)
       .setOption('chartArea', { left: '5%', top: '20%', width: '92%', height: '62%', backgroundColor: darkBg })
       .setOption('legend', darkLegend)
       .setOption('colors', ['#22c55e', '#ef4444'])
       .setOption('lineWidth', 2.5)
-      .setOption('curveType', 'function')
       .setOption('treatLabelsAsText', true)
       .setOption('hAxis', { textStyle: { color: '#94a3b8', fontSize: 8 }, slantedText: true, slantedTextAngle: 45, gridlines: { color: 'transparent' } })
       .setOption('vAxis', { viewWindow: { min: 0, max: 100 }, textStyle: { color: '#cbd5e1', fontSize: 9 }, gridlines: { color: gridCol, count: 5 }, minorGridlines: { color: darkBg }, baselineColor: '#475569' })
       .setPosition(50, 1, 0, 0)
-      .setOption('width', 1310)
+      .setOption('width', 1398)
       .setOption('height', 300)
       .build();
-    sh.insertChart(tapeChart);
-  } catch (chartErr) {
-    Logger.log('Chart creation warning: ' + chartErr);
+    // Stage replacements before removing any of the managed charts.
+    [oiChart,gexChart,tapeChart].forEach(c => sh.insertChart(c));
+    SpreadsheetApp.flush();
+    previous.forEach(c => sh.removeChart(c));
+}
+
+// The archive and journal are source records. PERFORMANCE is a rebuildable view.
+function sessionDate_(value) {
+  if (value instanceof Date && !isNaN(value.getTime())) return Utilities.formatDate(value, 'Asia/Kolkata', 'yyyy-MM-dd');
+  let str = String(value || '').trim().replace(/^'/, '');
+  const english = str.match(/^([A-Za-z]{3})[A-Za-z]*\s+(\d{1,2}),?\s+(\d{4})$/);
+  if (english) str = english[2] + '-' + english[1] + '-' + english[3];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const mon = str.match(/^(\d{1,2})-([A-Za-z]{3}|\d{2})-(\d{4})(?:\s|$)/);
+  if (!mon) return '';
+  const tick = parseNseTimestamp_(mon[0].trim() + ' 12:00:00');
+  return tick ? new Date(tick + 19800000).toISOString().slice(0, 10) : '';
+}
+
+function distinctTicks_(rows) {
+  const last = new Map();
+  return rows.filter((r) => {
+    const symbol = String(r[3] || '').trim();
+    const ms = r[2] instanceof Date ? r[2].getTime() : parseNseTimestamp_(r[2]);
+    if (!symbol || !ms || !(Number(r[4]) > 0) || ms <= (last.get(symbol) || 0)) return false;
+    last.set(symbol, ms);
+    return true;
+  });
+}
+
+function paperReport_(archive, trades, activeDay) {
+  const days = new Map();
+  archive.forEach((r) => {
+    const day = sessionDate_(r[0]);
+    if (!day || ![r[8], r[9], r[11]].every((x) => typeof x === 'number' && Number.isFinite(x))) return;
+    days.set(day, { day, trades: r[8], wins: r[9], pnl: r[11], kind: 'Archive' });
+  });
+  const closed = trades.filter((r) => /\bCLOSED\b/.test(String(r[11])) && typeof r[13] === 'number' && Number.isFinite(r[13]));
+  if (activeDay && closed.length) {
+    // On manual archive, the journal and DAILY_LEARN may describe the same day.
+    const old = days.get(activeDay);
+    if (!old || closed.length >= old.trades) {
+      days.set(activeDay, { day: activeDay, trades: closed.length, wins: closed.filter(r => r[13] > 0).length,
+        pnl: Math.round(closed.reduce((s, r) => s + r[13], 0)), kind: 'Journal' });
+    }
+  }
+  const daily = Array.from(days.values()).sort((a, b) => a.day.localeCompare(b.day));
+  let pnl = 0, wins = 0, count = 0, peak = 0, drawdown = 0, best = null;
+  daily.forEach((d) => {
+    pnl += d.pnl;
+    count += d.trades;
+    wins += d.wins;
+    peak = Math.max(pnl, peak);
+    d.total = pnl;
+    d.drawdown = pnl - peak;
+    drawdown = Math.min(drawdown, d.drawdown);
+    if (!best || best.pnl < d.pnl) best = d;
+  });
+  return { daily, count, wins, pnl, drawdown, best, share: best && pnl > 0 ? best.pnl / pnl : null };
+}
+
+function readRows_(sh, first, width) {
+  const n = sh ? sh.getLastRow() - first + 1 : 0;
+  return n > 0 ? sh.getRange(first, 1, n, width).getValues() : [];
+}
+
+function reportFromSheets_(ss) {
+  const last = JSON.parse(PropertiesService.getScriptProperties().getProperty(PROP_KEYS.LAST_STATE) || '{}');
+  const day = sessionDate_(last.nseTimestamp) ||
+    sessionDate_(PropertiesService.getScriptProperties().getProperty(PROP_KEYS.ACTIVE_SESSION_DAY));
+  return paperReport_(readRows_(ss.getSheetByName(SHEET_NAMES.LEARN), 3, 14),
+    readRows_(ss.getSheetByName(SHEET_NAMES.PAPER), 4, 14), day);
+}
+
+function renderPerformance_(ss, report, install) {
+  let sh = ss.getSheetByName(SHEET_NAMES.PERF);
+  if (!sh && install) sh = ss.insertSheet(SHEET_NAMES.PERF);
+  if (!sh) return;
+  if (sh.getLastRow() && sh.getRange('A1').getValue() !== PERF_TITLE) throw Error('PERFORMANCE already contains other data');
+  const n = report.daily.length;
+  const minRows = Math.max(MAX_TAPE_ROWS + 10, n + 12);
+  if (sh.getMaxRows() < minRows) sh.insertRowsAfter(sh.getMaxRows(), minRows - sh.getMaxRows());
+  if (install) {
+    sh.setTabColor('#0f766e').setHiddenGridlines(true);
+    [127,88,78,74,94,105,115,104,152,22,101,78,78].forEach((w,i) => sh.setColumnWidth(i+1,w));
+    sh.getRange('A1:I1').merge().setValue(PERF_TITLE).setFontSize(14);
+    sh.getRange('K1:M1').merge().setValue('NSE  /  DISTINCT TICKS');
+    sh.getRange('K2:M2').setValues([['IST','CE score','PE score']]);
+    sh.getRange('A2:I2').merge().setValue('Closed paper trades in rupees before fees and taxes   •   Open positions excluded   •   Archive and journal reconciled by date');
+    sh.getRange('A7:I7').merge();
+    sh.getRange('A8:I8').merge();
+    sh.getRange('A9:I9').setValues([['Session','Source','Trades','Wins','Win rate','Day P&L','Running P&L','Drawdown','Day magnitude']]);
+    sh.getRange('A1:I9').setVerticalAlignment('middle');
+    ['A1:I1','K1:M1','A9:I9','K2:M2'].forEach(a => sh.getRange(a).setBackground('#10293c').setFontColor('#ffffff').setFontWeight('bold'));
+    ['A2:I2','A7:I7','A8:I8'].forEach(a => sh.getRange(a).setBackground('#eef4f7').setFontColor('#24445a').setFontSize(9).setWrap(true));
+    sh.getRange('K3:M' + sh.getMaxRows()).setFontSize(9).setHorizontalAlignment('center');
+    sh.getRange('K3:K' + sh.getMaxRows()).setNumberFormat('@');
+    sh.getRange('L3:L' + sh.getMaxRows()).setFontColor('#047857');
+    sh.getRange('M3:M' + sh.getMaxRows()).setFontColor('#b42335');
+    sh.setRowHeights(1,9,28);
+    sh.setRowHeight(1,38);
+    sh.setFrozenRows(2);
+  }
+  const r = report;
+  const pct = x => x == null ? '—' : (x * 100).toFixed(1) + '%';
+  const cash = x => (x < 0 ? '−' : '') + '₹' + Math.abs(x).toLocaleString('en-IN');
+  const items = [['Sessions', n], ['Trades', r.count], ['Win rate', pct(r.count ? r.wins / r.count : null)],
+    ['Gross P&L', n ? cash(r.pnl) : '—'], ['Peak drawdown', n ? cash(r.drawdown) : '—'],
+    ['Best day share', pct(r.share)], ['Without best day', n > 1 ? cash(r.pnl - r.best.pnl) : '—'], ['Wins', r.wins]];
+  items.forEach(([label,value],i) => {
+    const col = [1,3,5,7][i % 4], row = i < 4 ? 3 : 5;
+    const cell = sh.getRange(row, col, 2, col === 7 ? 3 : 2);
+    if (install) cell.merge().setHorizontalAlignment('center').setVerticalAlignment('middle')
+      .setFontWeight('bold').setFontSize(11).setBackground(i % 2 ? '#e1f4f0' : '#f4f8fa').setFontColor('#123647');
+    cell.getCell(1,1).setValue(label + '\n' + value);
+  });
+  sh.getRange('A7').setValue(r.best ? 'Best day   ' + r.best.day + '   /   ' + cash(r.best.pnl) +
+    '     •     Share uses total P&L when positive. Drawdown is measured at session close.' : 'Waiting for recorded trades or an archived session.');
+  sh.getRange('A8').setValue('Historical paper outcomes span engine revisions. A high best-day share means results depend heavily on one session.');
+  const last = sh.getRange(sh.getMaxRows(), 1).getNextDataCell(SpreadsheetApp.Direction.UP).getRow();
+  if (last > 9 + n) sh.getRange(10 + n, 1, last - 9 - n, 9).clearContent().setBackground(null);
+  if (n) {
+    const scale = Math.max(1,...r.daily.map(d => Math.abs(d.pnl)));
+    const data = r.daily.map(d => [d.day, d.kind, d.trades, d.wins, d.trades ? d.wins/d.trades : '',
+      d.pnl, d.total, d.drawdown, d.pnl ? '▰'.repeat(Math.max(1,Math.round(Math.abs(d.pnl)*10/scale))) : '']);
+    sh.getRange(10,1,n,1).setNumberFormat('@');
+    const grid = sh.getRange(10,1,n,9);
+    grid.setValues(data).setFontSize(10).setVerticalAlignment('middle').setHorizontalAlignment('center')
+      .setBackgrounds(r.daily.map((d,i) => Array(9).fill(d.kind === 'Journal' ? '#daf5ee' : i%2 ? '#f1f5f9' : '#ffffff')));
+    sh.getRange(10,5,n,1).setNumberFormat('0.0%');
+    sh.getRange(10,6,n,3).setNumberFormat('#,##0;[Red](#,##0);0');
+    sh.getRange(10,9,n,1).setHorizontalAlignment('left').setFontSize(9)
+      .setFontColors(r.daily.map(d => [d.pnl < 0 ? '#be3945' : '#047857']));
+    sh.setRowHeights(10,n,26);
   }
 }
 
+function refreshPerformance_(ss) {
+  try { renderPerformance_(ss, reportFromSheets_(ss), false); }
+  catch (e) { console.error('Performance report: ' + e.message); }
+}
+
+function tickClock_(v) {
+  return v instanceof Date ? Utilities.formatDate(v, 'Asia/Kolkata', 'HH:mm:ss') : String(v).trim().split(/\s+/).pop();
+}
+
+function rebuildTimeline_(ss, rows) {
+  const sh = ss.getSheetByName(SHEET_NAMES.PERF);
+  const timeline = distinctTicks_(rows).map(r => [tickClock_(r[2]), r[17], r[18]]);
+  if (sh.getMaxRows() < timeline.length + 10) sh.insertRowsAfter(sh.getMaxRows(), timeline.length + 10 - sh.getMaxRows());
+  const old = sh.getLastRow();
+  if (old > 2) sh.getRange(3,11,old-2,3).clearContent();
+  if (timeline.length) sh.getRange(3,11,timeline.length,3).setValues(timeline);
+  PropertiesService.getScriptProperties().setProperty('APEX_TAPE_EXCLUDED', String(rows.length - timeline.length));
+}
+
+function journalCheck_(ss) {
+  const raw = readRows_(ss.getSheetByName(SHEET_NAMES.TAPE), 3, 23);
+  const trades = readRows_(ss.getSheetByName(SHEET_NAMES.PAPER), 4, 14);
+  const archive = readRows_(ss.getSheetByName(SHEET_NAMES.LEARN), 3, 14);
+  const body = JSON.stringify([raw, trades, archive]);
+  const checksum = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, body, Utilities.Charset.UTF_8));
+  return { checksum, raw: raw.length, distinct: distinctTicks_(raw).length, paper: trades.length, archived: archive.length };
+}
+
+// Return only operational metadata. Do not return settings or ledger contents.
+function layoutStatus_(ss) {
+  const terminal = ss.getSheetByName(SHEET_NAMES.TERMINAL);
+  const perf = ss.getSheetByName(SHEET_NAMES.PERF);
+  const report = reportFromSheets_(ss);
+  const charts = terminal.getCharts().map(c => ({
+    title: c.getOptions().get('title'),
+    subtitle: c.getOptions().get('subtitle'),
+    ranges: c.getRanges().map(r => r.getSheet().getName() + '!' + r.getA1Notation()),
+    column: c.getContainerInfo().getAnchorColumn(), row: c.getContainerInfo().getAnchorRow()
+  }));
+  const info = journalCheck_(ss);
+  const ready = perf && perf.getRange('A1').getValue() === PERF_TITLE;
+  let timeline = 0;
+  if (ready && perf.getLastRow() >= 3) timeline = perf.getRange(3,11,perf.getLastRow()-2,1).getValues().filter(r => r[0] !== '').length;
+  return {ok:true, revision:BUILD_ID, info, charts, timeline, installed:!!ready,
+    performance: { days:report.daily.length, trades:report.count, wins:report.wins, pnl:report.pnl, drawdown:report.drawdown, share:report.share },
+    labels: ready ? ['A3','C3','E3','G3','A5','C5','E5','G5'].map(a => perf.getRange(a).getDisplayValue()) : [],
+    widths: TERMINAL_COL_WIDTHS.map((w,i) => terminal.getColumnWidth(i+1)),
+    paperTitle: ss.getSheetByName(SHEET_NAMES.PAPER).getRange('A1').getDisplayValue(),
+    radarSource: ss.getSheetByName(SHEET_NAMES.RADAR).getRange('A58').getDisplayValue(),
+    warning: terminal.getRange('A4').getDisplayValue(), performanceId: ready ? perf.getSheetId() : null };
+}
+
+function setStatusLine_(sh, text, active) {
+  sh.getRange('A4').setValue(text);
+  sh.getRange('A4:N4').setBackground(active ? '#d7f4eb' : '#fff1d6').setFontColor(active ? '#065f46' : '#794410');
+}
+
+function styleTerminal_(term) {
+  const strip = term.getRange('A4:N4');
+  if (!term.getRange('A4').isPartOfMerge()) {
+    if (!strip.isBlank()) throw Error('The reserved status row is occupied. Nothing was merged.');
+    strip.merge();
+  }
+  strip.setVerticalAlignment('middle').setHorizontalAlignment('center').setFontWeight('bold').setFontSize(9).setWrap(true);
+  term.setRowHeight(4,30);
+  term.setFrozenRows(4);
+  term.setHiddenGridlines(true);
+  term.getRange('A1').setValue('APEX    /    OPTIONS DESK      •      NSE    /    INDIA      •      PAPER TRADING');
+  term.getRange('A2:N3').setWrap(true).setVerticalAlignment('middle');
+  term.setRowHeights(2,2,39);
+  term.getRange('A5').setValue('01     MARKET   /   Spot, futures and volatility');
+  term.getRange('I5').setValue('02     EXPOSURE   /   GEX, walls and direction');
+  term.getRange('A12').setValue('03     DIRECTION   /   Six weighted inputs    •    Score out of 100');
+  term.getRange('A21').setValue('04     CONTRACTS   /   Watchlist rankings    •    Paper entry filters apply separately');
+  ['A5:G5','I5:N5','A12:N12','A21:N21'].forEach(a => term.getRange(a).setBackground('#173952').setFontColor('#ffffff').setFontWeight('bold').setVerticalAlignment('middle'));
+  term.getRange('A6:N10').setVerticalAlignment('middle').setFontSize(9).setWrap(true);
+  term.setRowHeights(6,5,34);
+  term.getRange('J6').setBackground('#cff5e7').setFontColor('#065f46');
+  term.getRange('L6').setBackground('#fee2e2').setFontColor('#9f1239');
+  term.getRange('A14:N19').setWrap(true).setFontSize(9);
+  term.getRange('A23:N28').setWrap(true).setFontSize(9);
+  ['A14:N14','A16:N16','A18:N18','A23:N23','A25:N25','A27:N27'].forEach(a => term.getRange(a).setBackground('#f0f5f8'));
+  term.getRange('C14:C19').setFontWeight('bold').setFontColor('#047857');
+  term.getRange('D14:D19').setFontWeight('bold').setFontColor('#be123c');
+  term.getRange('A23:A25').setBackground('#d1fae5').setFontColor('#065f46').setFontWeight('bold');
+  term.getRange('A26:A28').setBackground('#ffe4e6').setFontColor('#9f1239').setFontWeight('bold');
+  term.setRowHeights(14,6,36);
+  term.setRowHeights(23,6,32);
+  term.getRange('A29:N30').setWrap(true).setVerticalAlignment('middle');
+  term.setRowHeight(29,34);
+  term.setRowHeight(30,72);
+  term.setRowHeights(31,19,20);
+}
+
+function styleJournal_(paper) {
+  [90,95,85,58,204,61,70,75,70,76,70,128,180,94].forEach((w,i) => paper.setColumnWidth(i+1,w));
+  paper.getRange('A1').setValue(PAPER_TITLE);
+  paper.getRange('M2').setValue('Gross P&L (Rs)');
+  paper.getRange('N3').setValue('Gross P&L (Rs)');
+  paper.getRange('H3').setValue('Bid / exit');
+  paper.getRange('A2:N3').setFontSize(9).setWrap(true).setVerticalAlignment('middle');
+  paper.getRange('A4:N' + paper.getMaxRows()).setFontSize(9).setWrap(true).setVerticalAlignment('middle');
+  paper.setRowHeights(2,2,36);
+  if (paper.getLastRow() >= 4) paper.setRowHeights(4,paper.getLastRow()-3,38);
+  paper.setHiddenGridlines(true);
+}
+
+function classifyBlocks_(flow, timestamp) {
+  const raw = flow && flow.asOnDate;
+  const day = sessionDate_(raw);
+  const sameDay = !!day && day === sessionDate_(timestamp);
+  const available = flow && Number(flow.blockCount) > 0 && typeof flow.blockNetCr === 'number' && Number.isFinite(flow.blockNetCr);
+  return { eligible: !!(sameDay && available), day, label: !day ? 'Block date unknown' :
+    !sameDay ? 'Prior or unmatched blocks ' + day : available ? 'Blocks ' + day : 'No block observations ' + day };
+}
+
+// Each NSE report has its own publication date. Keep older reports visible
+// as context but exclude them from the current session's six-way score.
+function sessionFlows_(sm, timestamp) {
+  const day = sessionDate_(timestamp);
+  const matches = value => !!day && sessionDate_(value) === day;
+  const part = matches(sm.partDate), cash = matches(sm.cashDate), volume = matches(sm.volAsOf);
+  return { part, cash, volume, smartBias: part ? sm.smartBias : '',
+    options: part ? sm.fiiCallNet - sm.fiiPutNet : 0,
+    cashNet: cash ? sm.fiiCashNet + sm.diiCashNet : 0,
+    futuresVolume: volume ? sm.fiiFutIdxVolNet : 0 };
+}
+
+function paperGate_(threshold, boost, net, tight, hhmm) {
+  const late = hhmm >= 1435;
+  const highGamma = net > 18000;
+  const base = tight ? Math.max(84, threshold) : threshold + (highGamma ? 5 : 0);
+  return { score: Math.max(base + boost, late ? 85 : 0), edge: tight || highGamma ? 18 : 14,
+    regime: (tight ? 'Tight market' : highGamma ? 'High GEX' : 'Standard') + (late ? ' · late breakout required' : '') };
+}
+
 function upgradeTerminalVisuals() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { return installLayout_(); }
+  finally { lock.releaseLock(); }
+}
+
+function installLayout_(expected) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const term = ss.getSheetByName(SHEET_NAMES.TERMINAL);
   const chain = ss.getSheetByName(SHEET_NAMES.CHAIN);
@@ -1383,34 +1644,41 @@ function upgradeTerminalVisuals() {
   const tape = ss.getSheetByName(SHEET_NAMES.TAPE);
   const paper = ss.getSheetByName(SHEET_NAMES.PAPER);
 
+  if (!(term && chain && radar && tape && paper)) throw Error('Missing source tabs');
+  const before = journalCheck_(ss);
+  if (before.raw && !before.distinct) throw Error('No dated exchange ticks found in the tape');
+  if (!term.getRange('A4').isPartOfMerge() && !term.getRange('A4:N4').isBlank()) throw Error('Status row in use');
+  if (expected && expected !== before.checksum) throw Error('Session changed during the review');
+  const report = reportFromSheets_(ss);
+  renderPerformance_(ss, report, true);
+  rebuildTimeline_(ss, readRows_(tape,3,23));
   if (term) {
     TERMINAL_COL_WIDTHS.forEach((w, idx) => term.setColumnWidth(idx + 1, w));
-    try { term.setRowHeight(2, 28); } catch (e) {}
-    term.getRange('A2:N2').setWrap(true);
-    term.getRange('F3:N3').setWrap(true);
-    term.getRange('A6:N10').setWrap(true);
-    term.getRange('A14:N19').setWrap(true).setVerticalAlignment('middle');
-    term.getRange('A23:N28').setWrap(true).setVerticalAlignment('middle');
     term.getRange('N23:N28').setHorizontalAlignment('left');
-    for (let pr = 14; pr <= 19; pr++) {
-      try { term.setRowHeight(pr, 26); } catch (e) {}
-    }
-    for (let pr = 23; pr <= 28; pr++) {
-      try { term.setRowHeight(pr, 24); } catch (e) {}
-    }
     const r30 = term.getRange('A30:N30');
     if (!term.getRange('A30').isPartOfMerge()) r30.merge();
     r30.setWrap(true).setVerticalAlignment('middle');
-    try { term.setRowHeight(30, 40); } catch (e) {}
+    styleTerminal_(term);
+    const cfg = readConfig_(ss);
+    setStatusLine_(term, 'PAPER   /   ' + (cfg.paperEnabled ? 'Enabled' : 'Disabled') + '    •    Base score ' +
+      cfg.entryThreshold + '    •    Max spread ' + cfg.maxSpreadPct + '%    •    ' + before.distinct +
+      ' distinct ticks   /   ' + before.raw + ' records    •    Last session snapshot', false);
   }
   ensureDailyLearnSheet_(ss);
   if (chain) {
     chain.setColumnWidth(5, 125);
     chain.setColumnWidth(33, 125);
   }
-  let gexSubtitle = '';
   if (radar) {
     renderRadarSectionD_(radar, null, PropertiesService.getScriptProperties(), true);
+    const source = radar.getRange('A58');
+    const label = source.getDisplayValue();
+    if (/^Live Inst Flow/i.test(label)) source.setValue(label.replace(/^Live Inst Flow/i,'Last block report'));
+    const original = term.getRange('A30').getDisplayValue();
+    if (original.includes('LIVE DECODER')) term.getRange('A30').setValue(original.replace('LIVE DECODER','SAVED DECODER').replace('DEEP NSE INTEL','SAVED NSE CONTEXT'));
+    radar.getRange('A2').setValue('A. CONTRACT RANKINGS   /   Relative scores only    •    See TERMINAL for paper eligibility');
+    radar.getRange('A4:L15').setVerticalAlignment('middle');
+    radar.setRowHeights(4,12,29);
     try {
       // Backfill H29:L51 SpotGamma ladder directly from existing live A31:G51 + TERMINAL metrics (no data reset!)
       radar.getRange('H29:L29').merge().setBackground('#0f172a').setFontColor('#38bdf8').setFontWeight('bold').setFontSize(8);
@@ -1438,28 +1706,25 @@ function upgradeTerminalVisuals() {
       const ladder = buildGexLadderMatrix_(ascPairs, meta);
       radar.getRange(31, 8, 21, 5).setValues(ladder.rows);
       radar.getRange('H29').setValue(ladder.subtitle);
-      gexSubtitle = ladder.subtitle;
     } catch (ldErr) {
-      Logger.log('GEX ladder backfill warning: ' + ldErr);
+      throw Error('GEX ladder backfill failed: ' + ldErr);
     }
   }
-  if (paper) {
-    paper.setColumnWidth(5, 235);
-    paper.setColumnWidth(12, 145);
-    paper.setColumnWidth(13, 230);
-  }
-  if (tape) {
-    const lastRow = tape.getLastRow();
-    if (lastRow >= 3) {
-      const times = tape.getRange(3, 2, lastRow - 2, 1).getDisplayValues().map((r) => ["'" + r[0]]);
-      tape.getRange(3, 2, lastRow - 2, 1).setNumberFormat('@').setValues(times);
-    }
-  }
-  if (term && radar && tape) {
-    rebuildTerminalCharts_(term, radar, tape, gexSubtitle);
-  }
+  styleJournal_(paper);
+  ensureTapeCapacity_(tape);
+  tape.getRange('A1').setValue('APEX   /   RAW FLOW TAPE     •     Legacy repeats retained for audit     •     Distinct observations on PERFORMANCE');
+  const learn = ss.getSheetByName(SHEET_NAMES.LEARN);
+  learn.getRange('A1').setValue('APEX   /   SESSION ARCHIVE     •     Rolling five-session calibration     •     P&L before costs');
+  learn.getRange('L2').setValue('Gross P&L');
+  learn.getRange('N2').setValue('Session notes');
+  [105,78,60,75,75,75,75,82,56,51,67,82,212,245].forEach((w,i) => learn.setColumnWidth(i+1,w));
+  learn.getRange('A2:N' + Math.max(3,learn.getLastRow())).setWrap(true).setVerticalAlignment('middle');
+  if (learn.getLastRow() > 2) learn.setRowHeights(3,learn.getLastRow()-2,56);
+  rebuildTerminalCharts_(term, radar, ss.getSheetByName(SHEET_NAMES.PERF));
   SpreadsheetApp.flush();
-  return { ok: true };
+  const status = layoutStatus_(ss);
+  if (status.info.checksum !== before.checksum || status.timeline !== before.distinct) throw Error('Layout integrity check failed');
+  return status;
 }
 
 /* ========================================================================== */
@@ -1486,7 +1751,7 @@ function doGet(e) {
   const params = (e && e.parameter) || {};
   const token = String(params.token || '').trim();
   if (!params.action) {
-    return jsonResponse_({ ok: true, service: 'APEX NSE Live Option Buyer Terminal', status: 'READY', bridgeVersion: 2 });
+    return jsonResponse_({ ok: true, service: 'APEX NSE Live Option Buyer Terminal', status: 'READY', bridgeVersion: 2, revision: BUILD_ID });
   }
   if (!token || token !== ensureToken_()) {
     return jsonResponse_({ ok: false, error: 'Unauthorized: invalid token' });
@@ -1520,10 +1785,6 @@ function bridgeRead_(action) {
     return jsonResponse_(state);
   }
 
-  if (action === 'upgradeCharts') {
-    return jsonResponse_(upgradeTerminalVisuals());
-  }
-
   if (action === 'paper') {
     const pSh = ss.getSheetByName(SHEET_NAMES.PAPER);
     const lastR = pSh ? pSh.getLastRow() : 0;
@@ -1554,6 +1815,14 @@ function doPost(e) {
   }
 
   try {
+    if (body.action === 'layoutStatus') return jsonResponse_(layoutStatus_(SpreadsheetApp.getActiveSpreadsheet()));
+    if (body.action === 'upgradeCharts') {
+      if (body.revision !== BUILD_ID || !body.checksum) return jsonResponse_({ok:false,error:'Review the current layout first'});
+      return jsonResponse_(installLayout_(body.checksum));
+    }
+    if (body.action && body.action !== 'status_heartbeat' && !body.optionChain) {
+      return jsonResponse_({ok:false,error:'Unknown action'});
+    }
     syncWebAppUrl_(SpreadsheetApp.getActiveSpreadsheet());
 
     if (body.action === 'status_heartbeat') {
@@ -1593,7 +1862,9 @@ function handleStatusHeartbeat_(body) {
   try {
     const props = PropertiesService.getScriptProperties();
     const rawLast = props.getProperty(PROP_KEYS.LAST_STATE);
-    const parsedLast = rawLast ? JSON.parse(rawLast) : { ok: true, cycle: Number(props.getProperty(PROP_KEYS.CYCLE)) || 0, ceScore: 50, peScore: 50 };
+    const parsedLast = rawLast ? JSON.parse(rawLast) : { ok: true, cycle: Number(props.getProperty(PROP_KEYS.CYCLE)) || 0 };
+    parsedLast.entryStatus = 'Standby · no new paper entries';
+    if (term) setStatusLine_(term, 'PAPER    /    Standby     •     ' + (parsedLast.nseTimestamp ? 'Last verified NSE quote   ' + parsedLast.nseTimestamp : 'Awaiting a verified NSE quote') + '     •     See PERFORMANCE for closed trades', false);
     parsedLast.statusLabel = String(body.statusLabel || 'SLEEPING (OFF)');
     parsedLast.isMarketOpen = false;
     parsedLast.verdict = String(body.bannerTitle || '🌙 MARKET CLOSED — AUTO-OFF');
@@ -2120,6 +2391,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const oiSpurts = payload.oiSpurts || null;
   const smartMoney = extractSmartMoney_(payload.smartMoney);
   const liveInstFlow = payload.liveInstFlow && typeof payload.liveInstFlow === 'object' ? payload.liveInstFlow : null;
+  const blockStatus = classifyBlocks_(liveInstFlow, nseTimestamp);
 
   // Exact time to expiry in years & minutes
   const tte = computeTimeToExpiry_(expiry, nseTimestamp);
@@ -2334,6 +2606,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
 
   // 6-Pillar Option Buyer Conviction Scoring
   const conviction = computeConvictionEngine_({
+    sessionFlows: sessionFlows_(smartMoney, nseTimestamp),
     spot: spot,
     futObj: futObj,
     vix: indicesInfo.vix,
@@ -2370,7 +2643,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     rvPct: rvPct,
     oiSpurts: oiSpurts,
     smartMoney: smartMoney,
-    liveInstFlow: liveInstFlow,
+    liveInstFlow: blockStatus.eligible ? liveInstFlow : null,
     liveDecoder: liveDecoder,
   });
 
@@ -2409,7 +2682,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     pcrChgOi: pcrChgOi,
     totalCeChgOi: totalCeChgOi,
     totalPeChgOi: totalPeChgOi,
-    dNetChgOi5m: dNetChgOi5m,
+    dNetChgOi5m: snap5m ? dNetChgOi5m : null,
     dNetChgOi15m: dNetChgOi15m,
     liveDecoder: liveDecoder,
     adaptiveParams: adaptiveParams,
@@ -2428,6 +2701,13 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     picks: picks,
     enriched: enriched,
   });
+  if (paperSummary.gate) {
+    const g = paperSummary.gate;
+    paperSummary.detail = g.regime + '   •   Required score ' + g.score + '   /   gap ' + g.edge +
+      '   •   ' + (paperSummary.reason || paperSummary.status);
+  } else {
+    paperSummary.detail = paperSummary.reason || paperSummary.status;
+  }
 
   // Save compact snapshot to CacheService only for live quoted chains (never cache Fut=0 & Straddle=0 pre-open rows)
   if (isFreshNseTick) {
@@ -2502,6 +2782,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     oiSpurts: oiSpurts,
     smartMoney: smartMoney,
     liveInstFlow: liveInstFlow,
+    blockStatus: blockStatus,
     liveDecoder: liveDecoder,
     conviction: conviction,
     picks: picks,
@@ -2521,6 +2802,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   // Cache slim UI state for Sidebar HUD
   const uiState = buildUiStateSummary_(ctx);
   props.setProperty(PROP_KEYS.LAST_STATE, JSON.stringify(uiState));
+  if (paperSummary.status.startsWith('CLOSED')) refreshPerformance_(ss);
 
   SpreadsheetApp.flush();
   return {
@@ -3036,11 +3318,12 @@ function computeConvictionEngine_(m) {
   const ffmcRatio = m.breadth.ffmcUpPct != null ? clamp_((m.breadth.ffmcUpPct - 50) / 50, -1, 1) : countRatio;
   const breadthRatio = m.breadth.ffmcUpPct != null ? (countRatio * 0.45 + ffmcRatio * 0.55) : countRatio;
   const ffmcChgBoost = m.breadth.ffmcWeightedChgPct != null ? clamp_(Number(m.breadth.ffmcWeightedChgPct) * 8, -7, 7) : 0;
-  const smartBias = m.smartMoney ? m.smartMoney.smartBias : '';
+  const flows = m.sessionFlows;
+  const smartBias = flows.smartBias;
   const fiiPriorCe = smartBias === 'BULLISH' ? 4 : smartBias === 'BEARISH' ? -4 : 0;
-  const fiiOptBias = m.smartMoney ? clamp_(((Number(m.smartMoney.fiiCallNet) || 0) - (Number(m.smartMoney.fiiPutNet) || 0)) / 50000 * 3, -3, 3) : 0;
-  const instCashBias = m.smartMoney ? clamp_(((Number(m.smartMoney.fiiCashNet) || 0) + (Number(m.smartMoney.diiCashNet) || 0)) / 2500 * 2, -2, 2) : 0;
-  const fiiVolBias = m.smartMoney ? clamp_((Number(m.smartMoney.fiiFutIdxVolNet) || 0) / 5000 * 2, -2, 2) : 0;
+  const fiiOptBias = clamp_(flows.options / 50000 * 3, -3, 3);
+  const instCashBias = clamp_(flows.cashNet / 2500 * 2, -2, 2);
+  const fiiVolBias = clamp_(flows.futuresVolume / 5000 * 2, -2, 2);
   const blockBias = m.liveInstFlow ? clamp_((Number(m.liveInstFlow.blockNetCr) || 0) / 200 * 2, -2, 2) : 0;
   const p6Ce = clamp_(Math.round(50 + breadthRatio * 34 + ffmcChgBoost + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost > 5 ? 5 : 0) + fiiPriorCe + fiiOptBias + instCashBias + fiiVolBias + blockBias), 0, 100);
   const p6Pe = clamp_(Math.round(50 - breadthRatio * 34 - ffmcChgBoost + (m.vix.percentChange > 2 ? 4 : 0) + (futPosBoost < -5 ? 5 : 0) - fiiPriorCe - fiiOptBias - instCashBias - fiiVolBias - blockBias), 0, 100);
@@ -3052,7 +3335,7 @@ function computeConvictionEngine_(m) {
   const vix5mNote = m.vixMetrics && m.vixMetrics.dSpot5m != null ? ' | VIX5m Δ: ' + fmtSigned_(vix5m, 2) : '';
   const rvNote = m.rvPct != null && m.rvPct > 0 ? ' | RV: ' + Number(m.rvPct).toFixed(1) + '%' : '';
   const ffmcNote = m.breadth.ffmcUpPct != null ? ' (' + Math.round(m.breadth.ffmcUpPct) + '%wt)' : '';
-  const fiiNote = m.smartMoney && m.smartMoney.partDate ? ' | FII(EOD ' + m.smartMoney.partDate + '): ' + fmtLakh_(m.smartMoney.fiiFutIdxNet) : '';
+  const fiiNote = m.smartMoney.partDate ? ' | FII ' + m.smartMoney.partDate + (flows.part ? ' counted' : ' context only') : '';
   const adjNote = m.liveDecoder && m.liveDecoder.regime ? ' | Adj: ' + m.liveDecoder.regime : '';
   const effNote = m.liveDecoder && m.liveDecoder.oiEfficiencyPct > 0 ? ' | OI-Eff: ' + m.liveDecoder.oiEfficiencyPct + '% (' + m.liveDecoder.flowQuality + ')' : '';
   const pillars = [
@@ -3092,7 +3375,8 @@ function computeConvictionEngine_(m) {
   let verdictFg = '#fde047';
   let verdictTone = 'neutral';
 
-  const chopWallBreak = (m.callWall.strike > 0 && m.spot > m.callWall.strike) || (m.putWall.strike > 0 && m.spot < m.putWall.strike);
+  const chopWallBreak = topSide === 'CE' ? m.callWall.strike > 0 && m.spot > m.callWall.strike :
+    m.putWall.strike > 0 && m.spot < m.putWall.strike;
   const chopBlocked = m.chop && m.chop.isChoppy && !chopWallBreak;
 
   if (m.smartMoney && m.smartMoney.inBan) {
@@ -3101,7 +3385,7 @@ function computeConvictionEngine_(m) {
     verdictFg = '#fecaca';
     verdictTone = 'ban';
     verdictReason = 'NSE F&O Security Ban active on this symbol. Fresh option buying disabled.';
-  } else if (topScore >= 76 && edge >= 14) {
+  } else if (!chopBlocked && topScore >= 76 && edge >= 14) {
     verdict = topSide === 'CE' ? '🔥 STRONG CE BUY' : '🔥 STRONG PE BUY';
     verdictBg = topSide === 'CE' ? '#065f46' : '#7f1d1d';
     verdictFg = '#ffffff';
@@ -3117,7 +3401,7 @@ function computeConvictionEngine_(m) {
       ' | Basis ' +
       fmtSigned_(futBasis, 1) +
       (ivVsVwap >= 0.25 ? ' | IV Expanding' : '');
-  } else if (chopBlocked && topScore < 82) {
+  } else if (chopBlocked) {
     verdict = '⚠️ CHOPPY WHIPSAW — WAIT';
     verdictBg = '#78350f';
     verdictFg = '#fef3c7';
@@ -3154,16 +3438,15 @@ function computeConvictionEngine_(m) {
 }
 
 function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWall) {
-  const rankSide = (side, minD, maxD, penalty) => {
+  const rankSide = (side, minD, maxD) => {
     const cands = [];
     nearSlice.forEach((row) => {
       const leg = side === 'CE' ? row.ce : row.pe;
       const absDelta = Math.abs(leg.delta);
-      if (leg.ltp < 5 || leg.spreadPct == null || !(absDelta > 0 && absDelta >= minD && absDelta <= maxD)) return;
+      if (leg.ltp < 5 || leg.spreadPct == null || leg.spreadPct > cfg.maxSpreadPct ||
+          !(absDelta > 0 && absDelta >= minD && absDelta <= maxD)) return;
 
-      let pickScore = leg.buyerScore - penalty;
-      if (leg.spreadPct <= cfg.maxSpreadPct) pickScore += 8;
-      else pickScore -= 16;
+      let pickScore = leg.buyerScore + 8;
       if (leg.regime === 'SHORT BUILD') pickScore -= 14;
       else if (leg.regime === '⚡30s SQUEEZE' || leg.regime === '⚡5m SQUEEZE') pickScore += 6;
       else if (leg.regime === '🔥REVERSAL BUY') pickScore += 4;
@@ -3199,11 +3482,7 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
   };
 
   const fillTop3 = (side) => {
-    const primary = rankSide(side, cfg.minDelta, cfg.maxDelta, 0);
-    if (primary.length >= 3) return primary.slice(0, 3);
-    const seen = new Set(primary.map((c) => c.strike));
-    const secondary = rankSide(side, 0.10, 0.86, 6).filter((c) => !seen.has(c.strike));
-    return primary.concat(secondary).slice(0, 3);
+    return rankSide(side, cfg.minDelta, cfg.maxDelta).slice(0, 3);
   };
 
   return {
@@ -3224,6 +3503,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
 
   if (!paperSh || (!cfg.paperEnabled && !openPos)) {
     props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
+    summary.reason = !paperSh ? 'Journal unavailable' : 'Paper trading disabled';
     return summary;
   }
 
@@ -3253,6 +3533,10 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
 
   // 1. Manage existing open position
   if (openPos) {
+    if (openPos.rowIdx < 4 || paperSh.getRange(openPos.rowIdx, 1).getValue() !== openPos.tradeId) {
+      throw Error('Open paper position does not match the journal. Check the trade ID.');
+    }
+    if (!(openPos.lastBid > 0)) throw Error('No verified bid for the open paper position.');
     // Prevent cross-day or post-expiry PAUSED deadlock if feeder stopped before 15:25 IST
     const todayIst = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
     const entryIst = openPos.entryTsMs
@@ -3261,9 +3545,9 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     const posExpired =
       Boolean(openPos.expiry) && parseNseDate_(openPos.expiry, 15, 30, 0) < nowMs;
     if (entryIst !== todayIst || posExpired) {
-      const settleBid = openPos.lastBid > 0 ? openPos.lastBid : openPos.entryAsk;
+      const settleBid = openPos.lastBid;
       const settleMtm = (settleBid - openPos.entryAsk) * openPos.lotSize;
-      const settleReason = posExpired ? 'EXPIRED AUTO SETTLE' : 'PRIOR-DAY AUTO SETTLE';
+      const settleReason = posExpired ? 'EXPIRY (LAST MARK)' : 'PRIOR DAY (LAST MARK)';
       updatePaperRow_(
         paperSh,
         openPos.rowIdx,
@@ -3277,7 +3561,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       );
       props.deleteProperty(PROP_KEYS.PAPER_OPEN);
       recomputePaperHeader_(paperSh, null);
-      openPos = null;
+      return { status: 'CLOSED (' + settleReason + ')', contract: openPos.contract, entryAsk: openPos.entryAsk, currBid: settleBid, mtmRs: settleMtm };
     }
   }
 
@@ -3287,7 +3571,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       (openPos.symbol && openPos.symbol !== state.symbol) ||
       (openPos.expiry && openPos.expiry !== state.expiry)
     ) {
-      const holdBid = openPos.lastBid > 0 ? openPos.lastBid : openPos.entryAsk;
+      const holdBid = openPos.lastBid;
       const holdMtm = (holdBid - openPos.entryAsk) * openPos.lotSize;
       return {
         status: 'PAUSED (' + openPos.symbol + ' ' + (openPos.expiry || '') + ')',
@@ -3300,9 +3584,9 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
 
     const matchRow = state.enriched.find((r) => r.strike === openPos.strike);
     const leg = matchRow ? (openPos.side === 'CE' ? matchRow.ce : matchRow.pe) : null;
-    const rawBid = leg && state.isFreshNseTick !== false ? leg.bid : 0;
+    const rawBid = leg && leg.spreadPct != null && state.isFreshNseTick !== false ? leg.bid : 0;
     const validQuote = rawBid > 0;
-    const currBid = validQuote ? rawBid : (openPos.lastBid > 0 ? openPos.lastBid : openPos.entryAsk);
+    const currBid = validQuote ? rawBid : openPos.lastBid;
     openPos.lastBid = currBid;
     if (state.spot > 0) {
       openPos.bestSpot =
@@ -3346,7 +3630,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     const hardStopPct = state.tteMinutes <= 180 ? -20 : -26;
     const spotAgainst5m = openPos.side === 'CE' ? (state.dSpot5m || 0) < -15 * spotScale : (state.dSpot5m || 0) > 15 * spotScale;
     if (state.tteMinutes <= 12 || istHHMM >= 1525) {
-      exitReason = 'EOD / 0DTE AUTO CLOSE';
+      exitReason = 'EOD / 0DTE AUTO CLOSE' + (validQuote ? '' : ' (LAST MARK)');
     } else if (validQuote && openPos.ratchetSl > 0 && currBid <= openPos.ratchetSl) {
       exitReason = 'RATCHET TRAIL HIT (' + openPos.ratchetSl.toFixed(2) + ')';
     } else if (validQuote && oppScore >= 68 && oppScore > sideScore + 10) {
@@ -3371,7 +3655,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
 
     if (exitReason) {
       updatePaperRow_(paperSh, openPos.rowIdx, currBid, openPos.peakBid, openPos.ratchetSl || 0, openPos.entryScore || 0, state.istNowStr + ' CLOSED', exitReason, mtmRs);
-      if (exitReason !== 'EOD / 0DTE AUTO CLOSE') {
+      if (!exitReason.startsWith('EOD / 0DTE AUTO CLOSE')) {
         recordPaperExit_(openPos, currBid, mtmRs, exitReason);
       }
       props.deleteProperty(PROP_KEYS.PAPER_OPEN);
@@ -3380,22 +3664,28 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     } else {
       props.setProperty(PROP_KEYS.PAPER_OPEN, JSON.stringify(openPos));
       const holdNote = validQuote ? 'Holding (' + fmtSigned_(pnlPct, 1) + '%)' : 'Holding (QUOTE STALE)';
-      updatePaperRow_(paperSh, openPos.rowIdx, currBid, openPos.peakBid, openPos.ratchetSl || 0, openPos.entryScore || 0, 'OPEN (LIVE)', holdNote, mtmRs);
+      updatePaperRow_(paperSh, openPos.rowIdx, currBid, openPos.peakBid, openPos.ratchetSl || 0, openPos.entryScore || 0, validQuote ? 'OPEN (LIVE)' : 'OPEN (LAST MARK)', holdNote, mtmRs);
       recomputePaperHeader_(paperSh, { contract: openPos.contract, mtmRs: mtmRs });
-      return { status: 'OPEN ' + openPos.side, contract: openPos.contract, entryAsk: openPos.entryAsk, currBid: currBid, mtmRs: mtmRs };
+      return { status: 'OPEN ' + openPos.side, reason: holdNote, contract: openPos.contract, entryAsk: openPos.entryAsk, currBid: currBid, mtmRs: mtmRs };
     }
   }
 
   // 2. Block phantom entries outside active intraday trading window (09:16-15:19 IST, >18m TTE, Market Open)
   const entryWindowOpen = cfg.paperEnabled && marketIsOpen && istHHMM >= 916 && istHHMM < 1520 && state.tteMinutes > 18;
   if (!entryWindowOpen) {
+    summary.reason = !marketIsOpen ? 'Market closed or unconfirmed' :
+      state.tteMinutes <= 18 ? 'Too close to expiry' : 'Outside entry hours · 09:16 to 15:19 IST';
     props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
     recomputePaperHeader_(paperSh, null);
     return summary;
   }
 
   // 3. Look for new clean option buyer entry (Chop Hysteresis + Distinct-Tick Persistence + Anti-Chase Cooldown)
-  if (state.isFreshNseTick === false) return summary;
+  if (state.isFreshNseTick === false) {
+    props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
+    summary.reason = 'Incomplete or stale quotes';
+    return summary;
+  }
   const nearMaxPainCrush =
     state.tteDays < 0.8 &&
     (state.dStraddle15mPct || 0) < -2.5 &&
@@ -3447,8 +3737,9 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   const inBan = Boolean(state.smartMoney && state.smartMoney.inBan);
   const adaptive = state.adaptiveParams || { scoreBoost: 0, deltaCap: 0.68 };
   const tightChopFilter = nearMaxPainCrush || insideNarrowVise || choppyRegime || straddleCrushing;
-  const reqScore = (tightChopFilter ? 84 : state.totalNetGex > 18000 ? cfg.entryThreshold + 5 : cfg.entryThreshold) + (Number(adaptive.scoreBoost) || 0);
-  const reqEdge = state.totalNetGex > 18000 || tightChopFilter ? 18 : 14;
+  const gate = paperGate_(cfg.entryThreshold, Number(adaptive.scoreBoost) || 0, state.totalNetGex, tightChopFilter, istHHMM);
+  const reqScore = gate.score, reqEdge = gate.edge;
+  summary.gate = gate;
 
   // v25 Counter-Trend Structure Guard (stops counter-DayOpen dips vs strong opposite Session OI like Friday T-001)
   const dayOpenDiffPct = state.dayOpenSpot > 0 ? ((state.spot - state.dayOpenSpot) / state.dayOpenSpot) * 100 : 0;
@@ -3471,13 +3762,14 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     !(state.conviction.topScore >= 89 && decAct === 'ROLL UP');
   const counterTrendBlocked = counterTrendPe || counterTrendCe;
 
-  // v25 Late-Day Exhaustion Guard (after 14:35 IST, only enter >= 84 explicit breakout with NetChgOI alignment — stops T-003 stalls)
+  // v25 Late-Day Exhaustion Guard (after 14:35 IST, only enter >= 85 explicit breakout with NetChgOI alignment — stops T-003 stalls)
   const explicitRangeBreak =
     hasRange20m &&
     (sideCand === 'CE'
       ? state.spot >= state.rangeMaxSpot + 5 * spotScale
       : state.spot <= state.rangeMinSpot - 5 * spotScale);
-  const lateNetOiAligned = sideCand === 'CE' ? (state.dNetChgOi5m || 0) >= 0 : (state.dNetChgOi5m || 0) <= 0;
+  const lateNetOiAligned = Number.isFinite(state.dNetChgOi5m) &&
+    (sideCand === 'CE' ? state.dNetChgOi5m > 0 : state.dNetChgOi5m < 0);
   const lateDayBlocked = istHHMM >= 1435 && !(state.conviction.topScore >= 85 && (wallBreak || explicitRangeBreak) && lateNetOiAligned);
 
   // v26 Post-Flush Bounce & Extreme Long-Gamma Pinning Guard (blocks 15-Dec T-001 style bottom/top chases)
@@ -3521,7 +3813,13 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   }
 
   let persistCount = 0;
-  if (!inBan && !counterTrendBlocked && !lateDayBlocked && !cooldownBlocked && !chasePinBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge) {
+  const reason = inBan ? 'Exchange ban' :
+    !['ce','pe'].includes(state.conviction.verdictTone) ? 'No directional setup' :
+    counterTrendBlocked ? 'Countertrend filter' : lateDayBlocked ? 'Late breakout or OI confirmation missing' :
+    cooldownBlocked ? 'Re-entry cooldown' : chasePinBlocked ? 'Exhaustion or gamma pin' :
+    state.conviction.topScore < reqScore ? 'Score below threshold' :
+    state.conviction.edge < reqEdge ? 'Insufficient score gap' : '';
+  if (!reason) {
     let prevSig = null;
     try {
       const rawSig = props.getProperty(PROP_KEYS.SIGNAL_STREAK);
@@ -3538,7 +3836,8 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   }
 
   const confirmedSignal = persistCount >= 2 || wallBreak || state.conviction.topScore >= reqScore + 7;
-  if (!inBan && !counterTrendBlocked && !lateDayBlocked && !cooldownBlocked && !chasePinBlocked && state.conviction.topScore >= reqScore && state.conviction.edge >= reqEdge && confirmedSignal) {
+  summary.reason = reason || 'Awaiting a second qualifying exchange tick';
+  if (!reason && confirmedSignal) {
     const side = sideCand;
     const slopeOk = side === 'CE' ? (state.dSpot5m || 0) >= -5 * spotScale : (state.dSpot5m || 0) <= 5 * spotScale;
     const notOverextended = wallBreak || (side === 'CE' ? (state.dSpot5m || 0) <= 32 * spotScale : (state.dSpot5m || 0) >= -32 * spotScale);
@@ -3579,6 +3878,8 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
         }
         return true;
       });
+    summary.reason = !slopeOk ? 'Momentum against entry' : !notOverextended ? 'Move extended' :
+      !wallClear ? 'Insufficient wall clearance' : !best ? 'No contract passed liquidity and risk limits' : '';
     if (slopeOk && notOverextended && wallClear && best) {
       props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
       const entryAsk = best.ask;
@@ -3620,7 +3921,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       ]]);
       props.setProperty(PROP_KEYS.PAPER_OPEN, JSON.stringify(newPos));
       recomputePaperHeader_(paperSh, { contract: newPos.contract, mtmRs: (initBid - entryAsk) * state.lotSize });
-      return { status: 'ENTERED ' + best.side, contract: newPos.contract, entryAsk: entryAsk, currBid: initBid, mtmRs: (initBid - entryAsk) * state.lotSize };
+      return { status: 'ENTERED ' + best.side, gate: gate, contract: newPos.contract, entryAsk: entryAsk, currBid: initBid, mtmRs: (initBid - entryAsk) * state.lotSize };
     }
   }
 
@@ -3666,7 +3967,7 @@ function recomputePaperHeader_(sh, openInfo) {
     'Win Rate', wr,
     'Realized (Rs)', Math.round(realized),
     'Open MTM (Rs)', openMtm,
-    'Net P&L (Rs)', Math.round(realized + openMtm),
+    'Gross P&L (Rs)', Math.round(realized + openMtm),
   ]]);
 }
 
@@ -3694,6 +3995,8 @@ function renderTerminalSheet_(ctx) {
     .setBackground(ctx.conviction.verdictBg)
     .setFontColor(ctx.conviction.verdictFg);
   sh.getRange('F3:N3').setValue(ctx.conviction.verdictReason);
+  setStatusLine_(sh, 'PAPER   /   ' + ctx.paperSummary.detail + '    •    ' + ctx.blockStatus.label +
+    (ctx.blockStatus.eligible ? ' counted' : ' excluded'), /^(OPEN|ENTERED)/.test(ctx.paperSummary.status));
 
   const gexRegime = ctx.totalNetGex < 0 ? 'SHORT GAMMA (TREND)' : 'LONG GAMMA (PIN)';
   const runway =
@@ -3778,7 +4081,6 @@ function renderTerminalSheet_(ctx) {
       r30.merge();
     }
     r30.setWrap(true).setVerticalAlignment('middle');
-    try { sh.setRowHeight(30, 40); } catch (rhErr) {}
     const decLine = ctx.liveDecoder
       ? '🔎 LIVE DECODER (' + ctx.liveDecoder.window + '): ' + ctx.liveDecoder.summary
       : '🔎 LIVE DECODER: Warming up 30s/5m strike deltas...';
@@ -3794,7 +4096,7 @@ function renderTerminalSheet_(ctx) {
       );
     }
     if (ctx.liveInstFlow) {
-      const blkStr = ctx.liveInstFlow.blockCount ? 'InstBlk: ' + fmtSigned_(ctx.liveInstFlow.blockNetCr, 0) + 'Cr' + (ctx.liveInstFlow.topBlock ? ' (' + ctx.liveInstFlow.topBlock + ')' : '') : '';
+      const blkStr = ctx.blockStatus.eligible ? 'Blocks ' + fmtSigned_(ctx.liveInstFlow.blockNetCr, 0) + 'Cr' + (ctx.liveInstFlow.topBlock ? ' (' + ctx.liveInstFlow.topBlock + ')' : '') : '';
       const actStr = (ctx.liveInstFlow.callsValCr || ctx.liveInstFlow.putsValCr)
         ? 'ActOpt CE/PE: ' + (ctx.liveInstFlow.callsValCr || 0) + '/' + (ctx.liveInstFlow.putsValCr || 0) + 'Cr'
         : (ctx.liveInstFlow.topActiveCe || ctx.liveInstFlow.topActivePe ? 'ActCE/PE: ' + (ctx.liveInstFlow.topActiveCe || '--') + ' / ' + (ctx.liveInstFlow.topActivePe || '--') : '');
@@ -4020,17 +4322,8 @@ function renderRadarSheet_(ctx) {
     sh.getRange('H30:L30').setValues([['GEX Label', 'Short Γ (-)', 'Long Γ (+)', '★ ATM Spot', 'Cum. GEX']]);
     sh.getRange('H29').setValue(ladder.subtitle);
     sh.getRange(31, 8, 21, 5).setValues(ladder.rows);
-    // Keep GEX chart subtitle fresh every ~6 cycles without rebuilding every 30s tick
-    if (ctx.cycle === 1 || (ctx.cycle && ctx.cycle % 6 === 0)) {
-      const termSh = ctx.ss.getSheetByName(SHEET_NAMES.TERMINAL);
-      if (termSh) {
-        const gexC = termSh.getCharts().find((c) => String((c.getOptions().get('title') || '')).includes('Dealer Net Gamma'));
-        if (gexC) {
-          termSh.updateChart(gexC.modify().setOption('subtitle', ladder.subtitle).build());
-        }
-      }
-    }
-  } catch (gexLadErr) {}
+    // Chart legend is static. Numeric context is written beside its source on this tick.
+  } catch (gexLadErr) { console.error('Gamma ladder: ' + gexLadErr.message); }
 
   // 4. Smart Money (D-1 EOD), Live Inst Flow & 30s Adjustment Decoder (5-card span grid A:B | C:D | E:F | G:H | I:L)
   try {
@@ -4080,7 +4373,7 @@ function renderRadarSheet_(ctx) {
     const po = ctx.preOpenFo || null;
     const gs = ctx.greekSummary || null;
     const liNotes = [];
-    if (li.topBlock) liNotes.push('Top Block: ' + li.topBlock);
+    if (ctx.blockStatus.eligible && li.topBlock) liNotes.push('Top Block: ' + li.topBlock);
     if (li.symFutCr || li.symOptCr) liNotes.push(ctx.symbol + ' Fut/Opt: ' + (li.symFutCr || 0) + '/' + (li.symOptCr || 0) + 'Cr');
     if (li.foOrdersToTrade) liNotes.push('O/T: ' + li.foOrdersToTrade + 'x');
     if (li.idxOptPremRelPct) liNotes.push('IdxOpt vs D-1: ' + fmtSigned_(li.idxOptPremRelPct, 1) + '%');
@@ -4090,9 +4383,9 @@ function renderRadarSheet_(ctx) {
     if (gs && (gs.netCharm || gs.avgVolga || gs.avgZomma)) liNotes.push('Chm/Vlg/Zma: ' + fmtSigned_(gs.netCharm || 0, 3) + '/' + fmtSigned_(gs.avgVolga || 0, 3) + '/' + fmtSigned_(gs.avgZomma || 0, 4));
     if ((li.topUnderlyings || []).length) liNotes.push('Top F&O: ' + li.topUnderlyings.slice(0, 3).join(', '));
     smRows.push([
-      'Live Inst Flow (' + (li.asOnDate || (sm && sm.volAsOf) || '--') + ')', '',
-      'InstBlk Net: ' + fmtSigned_(li.blockNetCr || 0, 1) + ' Cr', '',
-      'BlkGross: ' + (li.blockGrossCr || 0) + 'Cr | Stk: ' + fmtLakh_(sm ? sm.fiiFutStkNet : 0), '',
+      ctx.blockStatus.label, '',
+      ctx.blockStatus.eligible ? 'Net blocks ' + fmtSigned_(li.blockNetCr, 1) + ' Cr' : 'Excluded from scoring', '',
+      ctx.blockStatus.eligible ? 'Gross ' + li.blockGrossCr + ' Cr' : 'No verified session blocks', '',
       'ActOpt CE/PE: ' + (li.callsValCr || 0) + '/' + (li.putsValCr || 0) + 'Cr', '',
       liNotes.length ? liNotes.join(' | ') : 'Active F&O option turnover & institutional block flow.', '', '', '',
     ]);
@@ -4136,7 +4429,7 @@ function renderRadarSectionD_(sh, smRows, props, forceLayout) {
   const hdr53 = sh.getRange('A53:L53');
   if (!sh.getRange('A53').isPartOfMerge()) hdr53.merge();
   hdr53
-    .setValue('D. SMART MONEY (D-1 EOD), LIVE INST FLOW & 30s ADJUSTMENT DECODER')
+    .setValue('D. PRIOR SESSION, DATED BLOCK FLOW & STRIKE ADJUSTMENTS')
     .setBackground('#1e1b4b')
     .setFontColor('#ffffff')
     .setFontWeight('bold')
@@ -4183,7 +4476,7 @@ function renderRadarSectionD_(sh, smRows, props, forceLayout) {
     try {
       sh.setRowHeight(54, 26);
       for (let hr = 55; hr <= 59; hr++) {
-        sh.setRowHeight(hr, (hr === 56 || hr === 57 || hr === 59) ? 38 : 34);
+        sh.setRowHeight(hr, hr === 58 ? 70 : 52);
       }
     } catch (rhErr) {}
     if (props) props.setProperty(PROP_KEYS.LAYOUT_VER, 'v25');
@@ -4228,6 +4521,15 @@ function appendTapeRow_(ctx) {
   const nextRow = Math.max(3, sh.getLastRow() + 1);
   if (nextRow > sh.getMaxRows()) sh.insertRowsAfter(nextRow - 1, 100);
   sh.getRange(nextRow, 1, 1, row.length).setValues([row]).setFontSize(9);
+  const perf = ctx.ss.getSheetByName(SHEET_NAMES.PERF);
+  if (perf && perf.getRange('A1').getValue() === PERF_TITLE) {
+    const chartRow = nextRow - Number(PropertiesService.getScriptProperties().getProperty('APEX_TAPE_EXCLUDED') || 0);
+    if (chartRow < 3 || chartRow > perf.getMaxRows()) {
+      rebuildTimeline_(ctx.ss, readRows_(sh,3,23));
+    } else {
+      perf.getRange(chartRow,11,1,3).setValues([[tickClock_(ctx.nseTimestamp),row[17],row[18]]]);
+    }
+  }
 }
 
 function updateConfigExpiries_(ss, expiries, nextHoliday, scheduleText) {
@@ -4664,7 +4966,8 @@ function buildUiStateSummary_(ctx) {
     fiiFutIdxNet: ctx.smartMoney ? ctx.smartMoney.fiiFutIdxNet : 0,
     fiiFutStkNet: ctx.smartMoney ? ctx.smartMoney.fiiFutStkNet : 0,
     fiiFutIdxVolNet: ctx.smartMoney ? ctx.smartMoney.fiiFutIdxVolNet : 0,
-    blockNetCr: ctx.liveInstFlow ? ctx.liveInstFlow.blockNetCr : 0,
+    blockNetCr: ctx.blockStatus.eligible ? ctx.liveInstFlow.blockNetCr : null,
+    blockStatus: ctx.blockStatus,
     callsValCr: ctx.liveInstFlow ? ctx.liveInstFlow.callsValCr : 0,
     putsValCr: ctx.liveInstFlow ? ctx.liveInstFlow.putsValCr : 0,
     foOrdersToTrade: ctx.liveInstFlow ? (ctx.liveInstFlow.foOrdersToTrade || 0) : 0,
@@ -4682,6 +4985,7 @@ function buildUiStateSummary_(ctx) {
     topCe: ctx.picks.ce[0] || null,
     topPe: ctx.picks.pe[0] || null,
     paper: ctx.paperSummary,
+    entryStatus: ctx.paperSummary.detail,
   };
 }
 
@@ -4694,13 +4998,18 @@ function getSidebarState() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const cfg = readConfig_(ss);
   const raw = props.getProperty(PROP_KEYS.LAST_STATE);
-  const parsed = raw ? JSON.parse(raw) : { ok: true, cycle: 0, verdict: '⏳ WAITING', ceScore: 50, peScore: 50 };
+  const parsed = raw ? JSON.parse(raw) : { ok: true, cycle: 0, verdict: '⏳ WAITING' };
+  if (!parsed.nseTimestamp) { parsed.ceScore = null; parsed.peScore = null; }
+  if (!parsed.blockStatus || !parsed.blockStatus.eligible) parsed.blockNetCr = null;
   if (parsed.isMarketOpen && Date.now() - parseNseTimestamp_(parsed.nseTimestamp) > 180000) {
     parsed.statusLabel = 'STALE';
     parsed.isMarketOpen = false;
     parsed.verdict = 'WAIT — STALE QUOTES';
     parsed.verdictTone = 'neutral';
     parsed.verdictReason = 'The NSE timestamp is more than three minutes old.';
+    parsed.entryStatus = 'Paused · stale exchange quotes';
+    parsed.topCe = null;
+    parsed.topPe = null;
   }
   parsed.config = {
     symbol: cfg.symbol,
@@ -4708,8 +5017,10 @@ function getSidebarState() {
     expiryMode: cfg.expiryMode,
     paperEnabled: cfg.paperEnabled,
     intervalSec: cfg.intervalSec,
-    token: cfg.token,
-    webAppUrl: props.getProperty(PROP_KEYS.WEBAPP_URL) || getPublishedWebAppUrl_() || '',
+    threshold: cfg.entryThreshold,
+    maxSpreadPct: cfg.maxSpreadPct,
+    minDelta: cfg.minDelta,
+    maxDelta: cfg.maxDelta,
   };
   return parsed;
 }

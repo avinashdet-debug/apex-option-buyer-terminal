@@ -114,13 +114,13 @@
   <div class="grid2">
     <div class="card">
       <div class="lbl">CE Conviction</div>
-      <div id="ceScore" class="val green">50 / 100</div>
-      <div class="bar-wrap"><div id="ceBar" class="bar-ce" style="width:50%"></div></div>
+      <div id="ceScore" class="val green">—</div>
+      <div class="bar-wrap"><div id="ceBar" class="bar-ce" style="width:0"></div></div>
     </div>
     <div class="card">
       <div class="lbl">PE Conviction</div>
-      <div id="peScore" class="val red">50 / 100</div>
-      <div class="bar-wrap"><div id="peBar" class="bar-pe" style="width:50%"></div></div>
+      <div id="peScore" class="val red">—</div>
+      <div class="bar-wrap"><div id="peBar" class="bar-pe" style="width:0"></div></div>
     </div>
   </div>
 
@@ -151,7 +151,8 @@
   </div>
 
   <div class="card" style="margin-bottom:10px">
-    <div class="lbl">Top Buyer Contract Picks</div>
+    <div class="lbl">Contract watchlist</div>
+    <div id="gateBox" class="sub amber" aria-live="polite">Waiting for verified exchange quotes</div>
     <div id="pickCe" class="pick">CE #1: --</div>
     <div id="pickPe" class="pick">PE #1: --</div>
     <div id="deepIntelBox" class="sub" style="margin-top:6px;color:#38bdf8">Deep NSE: --</div>
@@ -179,11 +180,10 @@
   </div>
 
   <div class="card">
-    <div class="lbl">Headless Bridge &amp; Cloud Config</div>
-    <div class="sub" style="margin-top:4px">Web App URL:</div>
-    <div id="webappUrl" class="mono amber">--</div>
-    <div class="sub" style="margin-top:4px">Token:</div>
-    <div id="bridgeToken" class="mono green">--</div>
+    <div class="lbl">Data quality</div>
+    <div id="tickTime" class="sub">Awaiting exchange time</div>
+    <div id="blockDate" class="sub">Block report unavailable</div>
+    <div class="sub" style="margin-top:6px">Paper results are before costs. See PERFORMANCE for drawdown and best-day share. Bridge settings are available from the APEX menu.</div>
   </div>
 
   <script>
@@ -306,10 +306,14 @@
       document.getElementById('verdictTitle').textContent = s.verdict || '⏳ WAITING';
       document.getElementById('verdictSub').textContent = s.verdictReason || '';
 
-      const ce = Number.isFinite(Number(s.ceScore)) ? Number(s.ceScore) : 50;
-      const pe = Number.isFinite(Number(s.peScore)) ? Number(s.peScore) : 50;
-      document.getElementById('ceScore').textContent = ce + ' / 100';
-      document.getElementById('peScore').textContent = pe + ' / 100';
+      const ce = s.nseTimestamp && Number.isFinite(s.ceScore) ? s.ceScore : null;
+      const pe = s.nseTimestamp && Number.isFinite(s.peScore) ? s.peScore : null;
+      document.getElementById('ceScore').textContent = ce == null ? '—' : ce + ' / 100';
+      document.getElementById('peScore').textContent = pe == null ? '—' : pe + ' / 100';
+      document.getElementById('gateBox').textContent = isClosed ? 'Standby · No new paper entries' : s.entryStatus || 'Awaiting eligibility check';
+      document.getElementById('tickTime').textContent = s.nseTimestamp ? 'NSE · ' + s.nseTimestamp + ' IST' : 'Awaiting exchange time';
+      document.getElementById('blockDate').textContent = s.blockStatus
+        ? s.blockStatus.label + (s.blockStatus.eligible ? ' · counted' : ' · excluded') : 'No session-verified block report';
       document.getElementById('ceBar').style.width = Math.max(0, Math.min(100, ce)) + '%';
       document.getElementById('peBar').style.width = Math.max(0, Math.min(100, pe)) + '%';
 
@@ -329,7 +333,7 @@
       document.getElementById('cycleVal').textContent = '#' + (s.cycle || 0) + ' (' + (s.istNowStr || '--') + ')';
 
       const fmtPick = (p, lbl) => {
-        if (!p) return lbl + ': --';
+        if (isClosed || !p) return lbl + ' · —';
         const ltp = fmtNum(p.ltp, 1) || '--';
         const dlt = fmtNum(p.delta, 2) || '--';
         const gt = fmtNum(p.gammaThetaRatio, 1) || '--';
@@ -365,8 +369,6 @@
         document.getElementById('loopBtn').textContent = (directLoop ? 'Stop ' : 'Start ') + refreshSeconds + 's Direct Loop';
         if (!dirtyFields.sym && activeId !== 'symInput') document.getElementById('symInput').value = s.config.symbol || 'NIFTY';
         if (!dirtyFields.paper && activeId !== 'paperChk') document.getElementById('paperChk').checked = !!s.config.paperEnabled;
-        document.getElementById('webappUrl').textContent = s.config.webAppUrl || '(Deploy Web App in Apps Script)';
-        document.getElementById('bridgeToken').textContent = s.config.token || '--';
       }
 
       if (Array.isArray(s.expiries) && s.expiries.length && !dirtyFields.exp && activeId !== 'expSelect') {

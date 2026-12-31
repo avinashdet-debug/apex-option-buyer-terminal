@@ -16,6 +16,9 @@ assert.ok(tick && records.underlyingValue > 0 && filtered.data.length);
 // Replay at the recorded exchange time, then compare against the actual clock.
 const replay = gas.validateSnapshot_(b, input, new Date(tick));
 assert.ok(replay.ok && !replay.skipped, replay.error || replay.skipped);
+const recorded = {symbol: b.symbol, expiry: b.expiry, nseTimestamp: records.timestamp};
+const duplicate = gas.validateSnapshot_(b, input, new Date(tick), recorded);
+assert.equal(duplicate.skipped, 'Duplicate NSE tick');
 const current = gas.validateSnapshot_(b, input, new Date());
 const market = gas.extractMarketStatus_(b.marketStatus, b.giftNifty, records.timestamp);
 if (gas.isMarketOpenStatus_(market.marketStatus)) assert.ok(current.ok, current.error);
@@ -54,6 +57,27 @@ const levels = ladder.slice(Math.max(0, atmIndex - 10), atmIndex + 11);
 const chart = gas.buildGexLadderMatrix_(levels, {spot, atmStrike: atm.strikePrice});
 assert.equal(chart.rows.length, 21);
 assert.ok(chart.rows.every(row => row.length === 5));
+// Reconcile every signed chart bucket against the corresponding exchange strike.
+for (const [i, level] of levels.slice().reverse().entries()) {
+  const [label, negative, positive, atMoney] = chart.rows[i];
+  const value = Number(level.gex.toFixed(2));
+  assert.ok(label.includes(String(level.strike)));
+  assert.equal(atMoney, level.strike === atm.strikePrice ? value : '');
+  assert.equal(negative, level.strike !== atm.strikePrice && value < 0 ? value : '');
+  assert.equal(positive, level.strike !== atm.strikePrice && value > 0 ? value : '');
+}
+const day = new Date(tick + 19800000).toISOString().slice(0, 10);
+assert.equal(gas.sessionDate_(records.timestamp), day);
+const sm = gas.extractSmartMoney_(b.smartMoney);
+const flows = gas.sessionFlows_(sm, records.timestamp);
+const blocks = gas.classifyBlocks_(b.liveInstFlow, records.timestamp);
+assert.equal(flows.part, day === gas.sessionDate_(sm.partDate));
+assert.equal(flows.options, flows.part ? sm.fiiCallNet - sm.fiiPutNet : 0);
+assert.equal(flows.cashNet, day === gas.sessionDate_(sm.cashDate) ? sm.fiiCashNet + sm.diiCashNet : 0);
+assert.equal(flows.futuresVolume, day === gas.sessionDate_(sm.volAsOf) ? sm.fiiFutIdxVolNet : 0);
+if (blocks.day !== day || !(b.liveInstFlow?.blockCount > 0)) assert.equal(blocks.eligible, false);
+console.log('Reports eligible for scoring:', {participants:flows.part, cash:flows.cash,
+  volume:flows.volume, blocks:blocks.eligible});
 console.log(b.symbol, records.timestamp, market.marketStatus, ladder.length, 'strikes verified.',
   unavailable, 'unavailable spreads.', b.scanSummaries.length, 'related indices.',
   'Current session:', current.error || current.skipped || 'accepted');

@@ -1,0 +1,36 @@
+# APEX NSE paper terminal
+
+APEX reads exchange observations, ranks option contracts and records paper trades in Google Sheets. It has no order routing. All session times use India Standard Time.
+
+## Reading the workbook
+
+| Tab | What to check |
+| --- | --- |
+| TERMINAL | Check exchange time and market status first. Row 4 shows the paper engine's decision or the last saved session. A directional score alone does not create an entry. |
+| PERFORMANCE | Compare the gross closed result with drawdown and the result excluding the best day. The right-hand table supplies distinct exchange observations to the chart. |
+| OPTION_CHAIN | Inspect the bid, ask, implied volatility, Greeks and open interest around the selected strike. |
+| BUYER_RADAR | Review rankings and the 21-strike gamma estimate. Red indicates negative exposure, green positive and gold the at-the-money strike. The sign remains visible on the label. |
+| FLOW_TAPE | The current session's original observations include legacy repeats. The displayed timeline skips invalid, repeated and out-of-order timestamps per symbol. |
+| PAPER_TRADES | The journal shows the ask at entry, bid or last mark, exit reason and gross rupee result. |
+| DAILY_LEARN | The archive retains daily totals across sessions. Historical text describes earlier decisions and can reflect older versions. |
+| CONFIG | Keep the bridge and workflow credentials private. Confirm the symbol, expiry, lot size, spread, delta limits and paper settings before a session. |
+
+## From quote to paper entry
+
+- The bridge checks instrument, expiry, timestamp order and freshness. The normal age limit is three minutes. The closing window allows five. A poll can produce no new observation.
+- The six score weights are 25% covering, 20% momentum, 15% order book and volume, 15% gamma and walls, 15% volatility and time decay, and 10% breadth and related context. Weak momentum can cap the directional score. The scores are heuristic, with no probability calibration.
+- Participant positions, institutional cash, participant volume and block data each need a matching session date to affect the score. A ban or unresolved choppy market can suppress a directional signal. A breakout must clear the wall for the chosen direction.
+- New paper positions require fresh quotes, a confirmed open market, 09:16 through 15:19 and more than 18 minutes to expiry. Normal eligibility uses the configured score and a gap of 14. High positive gamma above 18,000 raises the base by five and requires a gap of 18. Tight conditions require at least 84 and a gap of 18. The last five archived rows can add up to three points and tighten the delta cap.
+- From 14:35, at least 85 points, a breakout and directional five-minute open-interest confirmation are required. Two qualifying ticks within three minutes normally confirm the setup. A wall break or seven points of extra score can satisfy confirmation earlier. Liquidity, cooldown, trend, exhaustion and contract checks still apply.
+- The engine marks one paper lot at the bid. It checks trailing protection, reversals, stalled moves, time and loss limits on updates. Quotes can gap between observations. A last-mark close uses a saved bid and is labelled in the journal.
+
+## Interpreting history
+
+Each session date contributes once. A journal with at least as many closed trades as the archive supersedes that day's archived total. Open positions stay outside the performance table. Drawdown is the largest fall from a prior session-close high, starting at zero. Best-day share divides the best session by positive total gross P&L and can exceed 100%. Fees, taxes, market impact and actual fills are outside the calculation. Historical results span releases and cannot validate new rules.
+
+## Deploy and verify
+
+1. Save `Code.gs` and `Sidebar.html` in the spreadsheet-bound Apps Script project. For a release, update `BUILD_ID`, create a version on the existing web app deployment and keep its URL. A GitHub push alone does not update Apps Script.
+2. For an existing terminal, use **APEX Option Buyer → Refresh Charts & Column Layout (Keep Data)** outside market hours. Leave the journal and tape intact. The action checks source values before and after rebuilding the derived view. Avoid initialization and reset actions on a populated workbook.
+3. Configure the ignored `bridge_config.json` locally using the example file. With Python, the feeder dependencies and Node.js installed, run `python verify_live.py`. It checks the deployed revision, chart sources, sheet totals and a real NSE snapshot. It does not submit the snapshot or create a trade. The GitHub Actions `smoke_test` mode checks exchange access separately.
+4. During the next open session confirm the exchange timestamp advances, the status strip explains eligibility, and distinct tick counts track new observations. If the feed stalls, inspect the feeder run and Apps Script executions. Keep the original session records for reconciliation.
