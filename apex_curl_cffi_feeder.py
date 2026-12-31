@@ -442,8 +442,6 @@ def _extract_oi_spurts(
                 if not isinstance(item, dict):
                     continue
                 qtype = str(item.get("type") or "").upper()
-                if qtype in quad_counts:
-                    quad_counts[qtype] += 1
                 opt_raw = str(item.get("optionType") or "").strip().lower()
                 if opt_raw.startswith("c"):
                     side = "CE"
@@ -455,6 +453,9 @@ def _extract_oi_spurts(
                     item_exp = str(item.get("expiryDate") or "").strip().lower()
                     if exp_filter and item_exp != exp_filter:
                         continue
+                    if qtype not in quad_counts:
+                        continue
+                    quad_counts[qtype] += 1
                     key = f"{_strike_key(item.get('strikePrice'))}_{side}"
                     sym_strikes[key] = {
                         "type": qtype,
@@ -473,6 +474,7 @@ def _extract_oi_spurts(
     for u in (raw_underlyings or {}).get("data") or []:
         if isinstance(u, dict) and str(u.get("symbol") or "").upper() == symbol.upper():
             und_info = {
+                "timestamp": (raw_underlyings or {}).get("timestamp"),
                 "latestOI": int(_num(u.get("latestOI"))),
                 "prevOI": int(_num(u.get("prevOI"))),
                 "changeInOI": int(_num(u.get("changeInOI"))),
@@ -1412,17 +1414,18 @@ class NseCurlClient:
             f"/api/option-chain-v3?type={urllib.parse.quote(asset_type)}"
             f"&symbol={urllib.parse.quote(sym)}&expiry={urllib.parse.quote(expiry)}"
         )
-        idx_name = INDEX_NAME_MAP.get(sym, "NIFTY 50") if asset_type.strip().lower().startswith("ind") else "NIFTY 50"
+        idx_name = INDEX_NAME_MAP.get(sym) if asset_type.strip().lower().startswith("ind") else None
         constituents = None
-        try:
-            raw_mw = self.get_json(
-                f"/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol={urllib.parse.quote(idx_name)}",
-                timeout=8.0,
-                referer="https://www.nseindia.in/market-data/live-equity-market",
-            )
-            constituents = _extract_constituents(raw_mw, idx_name)
-        except FEED_ERRORS as err:
-            print(f"[WARN] marketWatchApi skipped: {err}")
+        if idx_name:
+            try:
+                raw_mw = self.get_json(
+                    f"/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol={urllib.parse.quote(idx_name)}",
+                    timeout=8.0,
+                    referer="https://www.nseindia.in/market-data/live-equity-market",
+                )
+                constituents = _extract_constituents(raw_mw, idx_name)
+            except FEED_ERRORS as err:
+                print(f"[WARN] marketWatchApi skipped: {err}")
 
         # Keep the original points until the primary snapshot fixes the upper time bound.
         chart_idx = INDEX_NAME_MAP.get(sym) if asset_type.lower().startswith("ind") else None
@@ -1455,19 +1458,21 @@ class NseCurlClient:
             "nearBan": (daily_meta.get("nearBan") or [])[:5],
         } if (mwpl_pct is not None or daily_meta.get("nearBan")) else None
 
-        oi_spurts = None
+        raw_sp_c = raw_sp_u = None
         try:
             raw_sp_c = self.get_json(
                 "/api/live-analysis-oi-spurts-contracts?type=option",
                 timeout=8.0,
                 referer="https://www.nseindia.in/market-data/oi-spurts",
             )
+        except FEED_ERRORS as err:
+            logger.debug("Contract OI spurts unavailable (%s)", type(err).__name__)
+        try:
             raw_sp_u = self.get_json(
                 "/api/live-analysis-oi-spurts-underlyings",
                 timeout=8.0,
                 referer="https://www.nseindia.in/market-data/oi-spurts",
             )
-            oi_spurts = _extract_oi_spurts(raw_sp_c, raw_sp_u, sym, expiry)
         except FEED_ERRORS as err:
             print(f"[WARN] oi-spurts skipped: {err}")
 
@@ -1648,6 +1653,13 @@ class NseCurlClient:
         if len(target_strikes) != len(f_rows):
             raise ValueError("Duplicate NSE strikes")
         for side in ("CE", "PE"):
+            for row in f_rows:
+                leg = row.get(side) or {}
+                value = leg.get("underlyingValue")
+                if value is not None and float(value) != spot:
+                    raise ValueError("Inconsistent spot within the NSE chain")
+                if leg.get("optionType") not in (None, side):
+                    raise ValueError("Inconsistent option side within the NSE chain")
             totals = (raw_oc.get("filtered") or {}).get(side) or {}
             for key, field in (("totOI", "openInterest"), ("totVol", "totalTradedVolume")):
                 if totals.get(key) is None or sum(int((r.get(side) or {}).get(field) or 0) for r in f_rows) != int(totals[key]):
@@ -1656,7 +1668,14 @@ class NseCurlClient:
         chart_metrics = _extract_chart_metrics(charts.get(chart_idx), asof)
         vix_metrics = _extract_chart_metrics(charts.get("INDIA VIX"), asof)
         constituents = self._asof(("breadth", idx_name), constituents, asof)
-        oi_spurts = self._asof(("spurts", sym, expiry), oi_spurts, asof, "ts")
+        # The two NSE reports are updated on separate clocks.
+        raw_sp_c = self._asof(("spurt-contracts",), raw_sp_c, asof)
+        raw_sp_u = self._asof(("spurt-underlyings",), raw_sp_u, asof)
+        try:
+            oi_spurts = _extract_oi_spurts(raw_sp_c, raw_sp_u, sym, expiry) if raw_sp_c else None
+        except FEED_ERRORS as err:
+            logger.debug("OI spurt reports unavailable (%s)", type(err).__name__)
+            oi_spurts = None
         gift_nifty = self._asof(("gift",), gift_nifty, asof, "timestmp")
         raw_indices = self._asof(("indices",), raw_indices, asof)
         raw_greeks = self._asof(("greeks", sym, expiry), raw_greeks, asof)

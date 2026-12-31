@@ -51,7 +51,7 @@ const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
 // Allow a full session at the minimum 10 s interval, including the closing tick.
 const MAX_TAPE_ROWS = 2400;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
-const BUILD_ID = '2026.12.31-r4';
+const BUILD_ID = '2026.12.31-r5';
 const TERMINAL_COL_WIDTHS = [161, 107, 79, 75, 92, 90, 78, 122, 88, 94, 97, 101, 81, 138];
 const PAPER_TITLE = 'APEX   /   PAPER JOURNAL     •     Entry at ask, exit at bid     •     Trailing, reversal, time and loss limits     •     Before costs';
 const PERF_TITLE = 'APEX   /   PAPER PERFORMANCE';
@@ -2355,7 +2355,7 @@ function asOfInput_(input, quote, field) {
   return ts && tick && sessionDate_(raw) === sessionDate_(quote) && upper <= tick && tick - ts <= 180000 ? input : null;
 }
 
-function expiryTotals_(rows, filtered) {
+function expiryTotals_(rows, filtered, spot) {
   const strikes = new Set();
   const stats = {strikes:rows.length, ce:0, pe:0, ceChange:0, peChange:0, ceVol:0, peVol:0};
   for (const row of rows) {
@@ -2365,7 +2365,9 @@ function expiryTotals_(rows, filtered) {
     for (const side of ['CE','PE']) {
       const leg = row[side];
       if (!leg) continue;
-      if (leg.strikePrice != null && Number(leg.strikePrice) !== k) return null;
+      if ((leg.strikePrice != null && Number(leg.strikePrice) !== k) ||
+          (leg.optionType && leg.optionType !== side) ||
+          (leg.underlyingValue != null && Number(leg.underlyingValue) !== spot)) return null;
       const prefix = side.toLowerCase();
       const raw = [leg.openInterest,leg.changeinOpenInterest,leg.totalTradedVolume];
       if (raw.some(x => x == null || x === '')) return null;
@@ -2424,7 +2426,7 @@ function validateSnapshot_(payload, cfg, now, prev, eodWindow) {
   if (!resolveLotSize_(symbol, cfg.lotSizeOverride, payload.lotSize)) {
     return { ok: false, error: 'Missing contract lot size. Check NSE lot data or set Lot Size Override.' };
   }
-  const totals = expiryTotals_(rows, oc.filtered);
+  const totals = expiryTotals_(rows, oc.filtered, Number(records.underlyingValue) || extractSpotFromRows_(rows));
   if (!totals) return { ok:false, error:'Incomplete NSE expiry totals or inconsistent strikes' };
   payload.verifiedTotals = totals;
   if (payload.sourceQuote || payload.source === 'CFFI-LIVE') {
@@ -2497,7 +2499,9 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const rvDay = sessionDate_(payload.rvAsOf);
   const rvPct = rvDay && rvDay <= todayIst && payload.rvPct > 0 ? Number(payload.rvPct) : null;
   const mwpl = payload.mwpl && sessionDate_(payload.mwpl.asOf) && sessionDate_(payload.mwpl.asOf) <= todayIst ? payload.mwpl : null;
-  const oiSpurts = asOfInput_(payload.oiSpurts, nseTimestamp, 'ts');
+  const contracts = asOfInput_(payload.oiSpurts, nseTimestamp, 'ts');
+  const underlying = asOfInput_(contracts && contracts.underlying, nseTimestamp);
+  const oiSpurts = contracts ? Object.assign({}, contracts, {underlying}) : null;
   const smartMoney = extractSmartMoney_(payload.smartMoney);
   if (sessionDate_(payload.smartMoney && payload.smartMoney.banDate) !== todayIst) {
     smartMoney.inBan = false;
@@ -2506,7 +2510,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const scans = (payload.scanSummaries || []).filter(s => asOfInput_(s, nseTimestamp));
   const inputAudit = {totals:payload.verifiedTotals, rvDay, mwplDay:mwpl ? mwpl.asOf : null,
     times:{gift:mktInfo.giftTime || null, futures:fdata && fdata.timestamp, breadth:members && members.timestamp, indices:indices && indices.timestamp,
-      greeks:greekSummary && greekSummary.ts, spurts:oiSpurts && oiSpurts.ts,
+      greeks:greekSummary && greekSummary.ts, spurts:oiSpurts && oiSpurts.ts, underlyingOI:underlying && underlying.timestamp,
       chart:chartMetrics && chartMetrics.timestamp, vix:vixMetrics && vixMetrics.timestamp},
     scans:scans.map(s => ({symbol:s.symbol, expiry:s.expiry, timestamp:s.timestamp}))};
   const liveInstFlow = payload.liveInstFlow && typeof payload.liveInstFlow === 'object' ? payload.liveInstFlow : null;
@@ -2754,6 +2758,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   });
 
   if (missingFuture) mktInfo.marketStatus = 'WAIT FOR FUTURES';
+  else if (hasMappedFut && (!fdata.marketStatus || fdata.marketStatus.market !== 'FO')) mktInfo.marketStatus = 'WAIT FOR F&O STATUS';
   if (!isValidLiveChain || !isMarketOpenStatus_(mktInfo.marketStatus)) {
     conviction.verdict = 'WAIT — ' + (isValidLiveChain ? mktInfo.marketStatus : 'INCOMPLETE QUOTES');
     conviction.verdictReason = 'Waiting for an open market and valid live quotes.';
@@ -4477,7 +4482,7 @@ function renderRadarSheet_(ctx) {
       const q = ctx.oiSpurts.quadCounts || {};
       const mwStr = ctx.mwpl ? (' | ' + ctx.mwpl.asOf + (ctx.mwpl.symbolPct != null ? ' | MWPL: ' + ctx.mwpl.symbolPct + '%' : '') + ((ctx.mwpl.nearBan || []).length ? ' | NearBan: ' + ctx.mwpl.nearBan.slice(0, 3).join(',') : '')) : '';
       smRows.push([
-        'NSE OI Spurts (LIVE ' + (ctx.oiSpurts.ts || '--') + ')', '',
+        ctx.symbol + ' OI spurts ' + ctx.expiry + ' / ' + (ctx.oiSpurts.ts || '--').split(' ').pop(), '',
         'RR(Long): ' + (q.RR || 0) + ' | SR(Cov): ' + (q.SR || 0), '',
         'RS(Short): ' + (q.RS || 0) + ' | SS(Unw): ' + (q.SS || 0), '',
         'CE/PE Flow: ' + (ctx.oiSpurts.ceFlowCount || 0) + ' / ' + (ctx.oiSpurts.peFlowCount || 0), '',

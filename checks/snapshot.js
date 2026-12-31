@@ -27,6 +27,9 @@ const market = gas.extractMarketStatus_(b.marketStatus, b.giftNifty, records.tim
 if (market.giftTime) {
   assert.ok(gas.asOfInput_({timestamp:market.giftTime}, records.timestamp));
 }
+if (b.oiSpurts?.underlying?.timestamp) {
+  assert.ok(gas.asOfInput_(b.oiSpurts.underlying, records.timestamp));
+}
 const stats = b.verifiedTotals;
 assert.equal(stats.strikes, new Set(filtered.data.map(r => Number(r.strikePrice))).size);
 for (const side of ['CE','PE']) {
@@ -105,6 +108,8 @@ const ladder = filtered.data.map(row => {
   assert.ok(ce.delta >= 0 && pe.delta <= 0);
   for (const [leg,raw] of [[ce,row.CE],[pe,row.PE]]) {
     if (!raw) continue;
+    if (raw.underlyingValue != null) assert.equal(Number(raw.underlyingValue), spot);
+    if (raw.optionType) assert.equal(raw.optionType, raw === row.CE ? 'CE' : 'PE');
     assert.equal(leg.chgOi, Number(raw.changeinOpenInterest));
     assert.equal(leg.oi, Number(raw.openInterest));
     assert.equal(leg.vol, Number(raw.totalTradedVolume));

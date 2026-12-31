@@ -280,7 +280,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         "assetType": asset_type,
         "expiryMode": expiry_mode,
         "futIdx": fut_idx,
-        "idxName": idx_name_map.get(symbol, "NIFTY 50") if asset_type.strip().lower().startswith("ind") else "NIFTY 50",
+        "idxName": idx_name_map.get(symbol, "") if asset_type.strip().lower().startswith("ind") else "",
         "scanSymbols": [s for s in scan_symbols if s != symbol][:3],
     })
     return f"""
@@ -306,7 +306,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
 
   window.__apexChartCache = window.__apexChartCache || {{}};
   window.__apexInstCache = window.__apexInstCache || null;
-  const isChartEligible = cfg.assetType.toLowerCase().startsWith('ind') && cfg.idxName !== 'NIFTY MIDCAP SELECT';
+  const isChartEligible = !!cfg.idxName;
   const cachedChart = isChartEligible ? window.__apexChartCache[cfg.idxName] : null;
   const cachedVix = window.__apexChartCache['INDIA VIX'];
   const needChart = isChartEligible && (!cachedChart || (Date.now() - cachedChart.at) > 90000);
@@ -324,7 +324,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     fetchJson('/api/marketStatus').catch(() => null),
     cfg.futIdx ? fetchJson('/api/liveEquity-derivatives?index=' + encodeURIComponent(cfg.futIdx)).catch(() => null) : Promise.resolve(null),
     fetchJson('/api/NextApi/apiClient/OptionGreekApi?functionName=getOptionGreekTableData&symbol=' + encodeURIComponent(cfg.symbol) + '&params=expiryDate=' + encodeURIComponent(expiry)).catch(() => null),
-    fetchJson('/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol=' + encodeURIComponent(cfg.idxName)).catch(() => null),
+    cfg.idxName ? fetchJson('/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol=' + encodeURIComponent(cfg.idxName)).catch(() => null) : Promise.resolve(null),
     needChart ? fetchJson('/api/chart-databyindex-dynamic?index=' + encodeURIComponent(cfg.idxName)).catch(() => null) : Promise.resolve(null),
     needVix ? fetchJson('/api/chart-databyindex-dynamic?index=INDIA%20VIX').catch(() => null) : Promise.resolve(null),
     needPreOpen ? fetchJson('/api/market-data-pre-open?key=FO').catch(() => null) : Promise.resolve(null),
@@ -357,6 +357,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     const volgas = [], zommas = [];
     let atmCeIv = 0, atmCeIvVwap = 0, atmCeTwapIv = 0, atmPeIv = 0, atmPeIvVwap = 0, atmPeTwapIv = 0, dCe = Infinity, dPe = Infinity, netVanna = 0, netCharm = 0;
     const normIv = (v) => {{ const n = Number(v) || 0; return n > 0 && n < 2.5 ? n * 100 : n; }};
+    const expNumeric = expiry.replace(/-[a-z]{{3}}-/i, '-' + String(new Date(expiry + ' 00:00:00 GMT').getUTCMonth()+1).padStart(2,'0') + '-');
     rawGreeks.data.forEach((row) => {{
       const k = Number(row.strikePrice);
       const kStr = String(k);
@@ -364,7 +365,8 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       const nearAtm = gSpot > 0 && Math.abs(k - gSpot) / gSpot <= 0.02;
       ['CE', 'PE'].forEach((side) => {{
         const leg = row[side];
-        if (!leg) return;
+        if (!leg || leg.underlying !== cfg.symbol || Number(leg.strikePrice) !== k ||
+            ![expiry,expNumeric].includes(leg.expiryDate) || (leg.optionType && leg.optionType !== side)) return;
         const iv = Number(leg.ogdIv) || 0;
         const ivVwap = normIv(leg.ogdIvVwap);
         const twapIv = normIv(leg.ogdTwapIv);
@@ -418,8 +420,9 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       const drivers = [];
       stocks.forEach((s) => {{
         const pc = Number(s.pChange) || 0;
-        const w = Number(s.ffmc) > 0 ? Number(s.ffmc) : 1;
+        const w = Number(s.ffmc);
         if (pc > 0) cA++; else if (pc < 0) cD++; else cU++;
+        if (!(w > 0)) return;
         sumW += w; sumWChg += w * pc; if (pc > 0) upW += w;
         drivers.push({{ impact: w * Math.abs(pc), sym: String(s.symbol || ''), pChg: Number(pc.toFixed(2)), w }});
       }});
@@ -430,7 +433,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         advances: Number(adu.advances != null ? adu.advances : cA),
         declines: Number(adu.declines != null ? adu.declines : cD),
         unchanged: Number(adu.unchange != null ? adu.unchange : cU),
-        ffmcUpPct: sumW > 0 ? Number((100 * upW / sumW).toFixed(1)) : 50,
+        ffmcUpPct: sumW > 0 ? Number((100 * upW / sumW).toFixed(1)) : null,
         ffmcWeightedChgPct: sumW > 0 ? Number((sumWChg / sumW).toFixed(3)) : 0,
         topDrivers: drivers.slice(0, 5).map((d) => ({{ sym: d.sym, pChg: d.pChg, wtPct: sumW > 0 ? Number((100 * d.w / sumW).toFixed(1)) : 0 }})),
       }};
@@ -526,6 +529,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     const u = rawSpU.data.find((x) => x && String(x.symbol || '').toUpperCase() === cfg.symbol);
     if (u) {{
       undInfo = {{
+        timestamp: rawSpU.timestamp,
         latestOI: Number(u.latestOI) || 0,
         prevOI: Number(u.prevOI) || 0,
         changeInOI: Number(u.changeInOI) || 0,
@@ -546,12 +550,12 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         if (!Array.isArray(arr)) return;
         arr.forEach((it) => {{
           const qt = String(it.type || '').toUpperCase();
-          if (qt in quadCounts) quadCounts[qt]++;
           const ot = String(it.optionType || '').trim().toLowerCase();
           const side = ot.startsWith('c') ? 'CE' : ot.startsWith('p') ? 'PE' : '';
           if (!side || String(it.symbol || '').toUpperCase() !== cfg.symbol) return;
           const itExp = String(it.expiryDate || '').trim().toLowerCase();
-          if (expLow && itExp && itExp !== expLow) return;
+          if (itExp !== expLow || !Object.hasOwn(quadCounts, qt)) return;
+          quadCounts[qt]++;
           const kStr = String(Number(it.strikePrice));
           strikeTags[kStr + '_' + side] = {{ type: qt, chgOi: Number(it.changeInOI) || 0 }};
           if (highlights.length < 6) highlights.push(side + kStr + ':' + qt);
