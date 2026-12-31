@@ -444,6 +444,18 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   // 1s Chart ORB & Chop Metrics helper (reused for spot index and INDIA VIX)
   const quoteWall = Date.parse(rawOc.records.timestamp.replace(/-/g, ' ') + ' GMT');
   const openWall = Math.floor(quoteWall / 86400000) * 86400000 + 33300000;
+  let entryIndex = null;
+  if (cfg.symbol === 'NIFTY' && rawChart?.identifier === 'NIFTY 50') {{
+    const end = Date.now() + 19800000;
+    const live = (rawChart.grapthData || []).filter(pt => pt[0] >= quoteWall && pt[0] <= end &&
+      (pt.length < 3 || pt[2] === 'NM') && Number(pt[1]) > 0);
+    if (live.length) {{
+      const ts = live[live.length-1][0], mark = new Date(ts);
+      const values = live.filter(pt => pt[0] === ts).map(pt => Number(pt[1]));
+      entryIndex = {{timestamp:mark.toUTCString().slice(5,16).replace(/ /g,'-') + ' ' + mark.toISOString().slice(11,19),
+        low:Math.min(...values), high:Math.max(...values), count:values.length}};
+    }}
+  }}
   const extractChartMetrics = (rawCh) => {{
     if (!rawCh || !Array.isArray(rawCh.grapthData)) return null;
     const nm = rawCh.grapthData.filter((pt) => Array.isArray(pt) && pt.length >= 2 && pt[1] && pt[0] >= openWall && pt[0] <= quoteWall && (pt.length < 3 || pt[2] === 'NM')).map((pt) => [Number(pt[0]), Number(pt[1])]);
@@ -456,7 +468,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         const d = Math.abs(nm[i][0] - tgt);
         if (d < bDf) {{ bDf = d; bPx = nm[i][1]; }} else if (nm[i][0] > tgt) break;
       }}
-      return bDf <= 30000 && tgt >= openWall ? bPx : null;
+      return bDf <= (msBack === 60000 ? 5000 : 30000) && tgt >= openWall ? bPx : null;
     }};
     const winEr = (msBack) => {{
       const cut = lastTs - msBack; const bars = []; let lt = -1;
@@ -471,7 +483,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       return [pLen > 0 ? net / pLen : 1, pLen, bars.length];
     }};
     const [er15, path15, cnt15] = winEr(900000);
-    const mark = new Date(lastTs), ref5 = pxAt(300000), ref15 = pxAt(900000);
+    const mark = new Date(lastTs), ref1 = pxAt(60000), ref5 = pxAt(300000), ref15 = pxAt(900000);
     const tickPrices = nm.filter(([t,x]) => t === quoteWall && x > 0).map(([,x]) => x);
     const minChopPath = 28 * (currPx > 0 ? currPx / 25000 : 1);
     return {{
@@ -483,6 +495,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       orbReady: firstTs - openWall <= 60000 && lastTs - openWall >= 900000 && orbPts.length > 0,
       orb15High: orbPts.length ? Math.max(...orbPts) : currPx,
       orb15Low: orbPts.length ? Math.min(...orbPts) : currPx,
+      dSpot1m: ref1 == null ? null : Number((currPx - ref1).toFixed(2)),
       dSpot5m: ref5 == null ? null : Number((currPx - ref5).toFixed(2)),
       dSpot15m: ref15 == null ? null : Number((currPx - ref15).toFixed(2)),
       er15m: Number(er15.toFixed(4)),
@@ -810,6 +823,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     greekSummary: greekSummary,
     constituents: constituents,
     chartMetrics: chartMetrics,
+    entryIndex: entryIndex,
     vixMetrics: vixMetrics,
     preOpenFo: preOpenFo,
     oiSpurts: oiSpurts,

@@ -17,6 +17,45 @@ def exchange_time(clock):
     return datetime.strptime(clock + "+0530", "%H:%M:%S%z")
 
 
+def check_entry_audit(quote, exchange_ms):
+    """Check the selected publication and any paper entry against its recorded receipts."""
+    audit = quote["inputAudit"]
+    raw = quote["sourceQuote"]
+    if quote.get("source") == "CFFI-LIVE":
+        source = audit.get("chainSource") or {}
+        clocks = source.get("publications") or {}
+        selected = source.get("selected")
+        if clocks.get(selected) != raw["timestamp"] or any(
+                int(datetime.strptime(ts + "+0530", "%d-%b-%Y %H:%M:%S%z").timestamp()) * 1000 > exchange_ms
+                for ts in clocks.values() if ts):
+            raise SystemExit("The selected NSE publication is missing or older than another valid response.")
+        print(f"Selected {selected} from {clocks}", flush=True)
+    entry = audit.get("entry") or {}
+    if entry.get("limitMs") != 30000 or not isinstance(entry.get("entered"), bool):
+        raise SystemExit("Missing paper entry guard.")
+    print(f'Paper entry check: {entry.get("reason")}', flush=True)
+    if not entry["entered"]:
+        return
+    decision = entry["decisionMs"]
+    if not (quote["syncMs"] <= decision and 0 <= decision - exchange_ms == entry["ageMs"] <= 30000
+            and 0 <= entry["priorAgeMs"] <= 30000 and 0 < exchange_ms - entry["priorTickMs"] <= 75000
+            and entry["bid"] > entry["priorAsk"] > 0 and entry["volumeDelta"] > 0):
+        raise SystemExit("Paper entry failed freshness or premium follow-through checks.")
+    side = entry["side"]
+    sign = 1 if side == "CE" else -1
+    if side not in ("CE", "PE") or sign * entry["dSpot5m"] <= 0:
+        raise SystemExit("Paper entry lacks five-minute directional support.")
+    if raw["symbol"] == "NIFTY":
+        latest, index = entry["latestIndex"], audit["indexCheck"]
+        stamp = datetime.strptime(latest["timestamp"] + "+0530", "%d-%b-%Y %H:%M:%S%z")
+        index_ms = int(stamp.timestamp()) * 1000
+        movement = (index["low"] > entry["priorHigh"] and latest["high"] >= index["low"] if side == "CE"
+                    else index["high"] < entry["priorLow"] and latest["low"] <= index["high"])
+        if not (index["confirmed"] and exchange_ms <= index_ms <= raw["receivedMs"]
+                and 0 <= decision - index_ms <= 10000 and sign * entry["dSpot1m"] > 0 and movement):
+            raise SystemExit("NIFTY direction or latest index clock disagrees with the entry.")
+
+
 def check_source_quote(quote, row):
     """Never compare two different HTTP requests as if they were one NSE publication."""
     raw = quote.get("sourceQuote")
@@ -69,6 +108,7 @@ def check_source_quote(quote, row):
     sync = quote["syncMs"] - exchange_ms
     if age < 0 or age != raw["ageMs"] or sync < age or sync // 1000 != row["age"]:
         raise SystemExit("Exchange, feeder receipt and Apps Script sync clocks disagree.")
+    check_entry_audit(quote, exchange_ms)
     print(f"Same NSE observation verified. Age at fetch {age / 1000:.3f}s, "
           f"fetch to sync {(sync - age) / 1000:.3f}s, age at sync {sync / 1000:.3f}s.", flush=True)
 

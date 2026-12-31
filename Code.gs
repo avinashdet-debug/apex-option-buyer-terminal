@@ -51,7 +51,10 @@ const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
 // Allow a full session at the minimum 10 s interval, including the closing tick.
 const MAX_TAPE_ROWS = 2400;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
-const BUILD_ID = '2026.12.31-r6';
+const BUILD_ID = '2026.12.31-r7';
+const MAX_ENTRY_AGE_MS = 30000;
+const MAX_INDEX_AGE_MS = 10000;
+const MAX_CONFIRMATION_GAP_MS = 75000;
 const TERMINAL_COL_WIDTHS = [161, 107, 79, 75, 92, 90, 78, 122, 88, 94, 97, 101, 81, 138];
 const PAPER_TITLE = 'APEX   /   PAPER JOURNAL     •     Entry at ask, exit at bid     •     Trailing, reversal, time and loss limits     •     Before costs';
 const PERF_TITLE = 'APEX   /   PAPER PERFORMANCE';
@@ -2546,6 +2549,21 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const atmStrike = strikeList[atmIdx];
   const indexCheck = symbol === 'NIFTY' ? confirmNiftyAtm_(chartMetrics, nseTimestamp, strikeList, atmIdx) : null;
   if (indexCheck) inputAudit.indexCheck = indexCheck;
+  // Preserve source clocks for comparison without allowing arbitrary payload keys into state.
+  const chosen = payload.chainSource;
+  const hosts = ['www.nseindia.in', 'www.nseindia.com'];
+  if (chosen && hosts.includes(chosen.selected) && chosen.publications) {
+    const publications = {};
+    for (const host of hosts) {
+      const stamp = chosen.publications[host];
+      if (parseNseTimestamp_(stamp)) publications[host] = stamp;
+    }
+    inputAudit.chainSource = {selected:chosen.selected, publications};
+  }
+  const observed = payload.entryIndex;
+  const entryIndex = symbol === 'NIFTY' && observed && parseNseTimestamp_(observed.timestamp) ?
+    {timestamp:observed.timestamp, low:Number(observed.low), high:Number(observed.high), count:Number(observed.count)} : null;
+  inputAudit.entry = {limitMs:MAX_ENTRY_AGE_MS, latestIndex:entryIndex, entered:false};
   const atmRow = sortedRows[atmIdx] || {};
   const atmCe = atmRow.CE || {};
   const atmPe = atmRow.PE || {};
@@ -2810,7 +2828,9 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   // Paper Trading Engine (2-Stage Ratchet + Chop Hysteresis + Anti-Chase Cooldown + Fast Stall Exit + v25 Day-Open/Late-Day Guards)
   const paperSummary = runPaperTradeEngine_(ss, cfg, props, {
     nowMs: syncMs,
-    tickMs, tickSeconds: change.seconds, indexCheck,
+    tickMs, tickSeconds: change.seconds, indexCheck, entryIndex,
+    previousTick:prevSnap && prevSnap.tsMs, entryAudit:inputAudit.entry,
+    receivedMs:payload.sourceQuote && payload.sourceQuote.receivedMs,
     istNowStr: istNowStr,
     isFreshNseTick: isFreshNseTick,
     symbol: symbol,
@@ -2846,6 +2866,20 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     picks: picks,
     enriched: enriched,
   });
+  inputAudit.entry.reason = paperSummary.reason || paperSummary.status;
+  // A directional score alone is never a confirmed entry.
+  if (['ce','pe'].includes(conviction.verdictTone)) {
+    if (paperSummary.status.startsWith('ENTERED ')) {
+      conviction.verdict = 'PAPER ENTRY · ' + conviction.topSide;
+      conviction.verdictReason = paperSummary.contract + ' · two confirmed quotes';
+    } else {
+      conviction.verdict = paperSummary.status === 'FLAT' ? 'WAIT · ' + conviction.topSide + ' bias' : 'PAPER · ' + paperSummary.status;
+      conviction.verdictReason = paperSummary.reason || paperSummary.status;
+      conviction.verdictTone = 'neutral';
+      conviction.verdictBg = '#1e293b';
+      conviction.verdictFg = '#fde047';
+    }
+  }
   if (paperSummary.gate) {
     const g = paperSummary.gate;
     paperSummary.detail = g.regime + '   •   Required score ' + g.score + '   /   gap ' + g.edge +
@@ -3615,6 +3649,7 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
         thetaHr: leg.thetaHr,
         gammaThetaRatio: leg.gammaThetaRatio,
         tickLtpDelta: leg.tickLtpDelta,
+        volume: leg.vol,
         volOiRatio: leg.volOiRatio,
         lotCost: leg.ask * lotSize,
         score: clamp_(Math.round(pickScore), 0, 100),
@@ -3639,6 +3674,71 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
 /* ========================================================================== */
 /* 8. PAPER TRADING RATCHET ENGINE                                            */
 /* ========================================================================== */
+
+// A quote may still be valid for the tape or managing an existing position
+// while being too old to initiate a new paper trade.
+function entryAgeReason_(tick, now) {
+  const age = now - tick;
+  if (!Number.isFinite(tick) || !Number.isFinite(now) || !Number.isFinite(age) || age < 0) return 'Invalid exchange clock';
+  return age > MAX_ENTRY_AGE_MS ? 'Entry paused · quote age ' + (age/1000).toFixed(1) + 's exceeds 30s' : '';
+}
+
+function entryDirectionReason_(state, side, now) {
+  const age = entryAgeReason_(state.tickMs, now);
+  if (age) return age;
+  if (!['CE','PE'].includes(side)) return 'No direction';
+  const sign = side === 'CE' ? 1 : -1;
+  if (state.symbol !== 'NIFTY') {
+    return sign * state.dSpot5m > 0 ? '' : 'Waiting for five-minute directional support';
+  }
+  const check = state.indexCheck, chart = state.chartMetrics;
+  if (!check || !check.confirmed || !chart || parseNseTimestamp_(chart.timestamp) !== state.tickMs) {
+    return 'Waiting for same-second NIFTY confirmation';
+  }
+  const recent = state.entryIndex;
+  const ts = recent && parseNseTimestamp_(recent.timestamp);
+  if (!ts || ts < state.tickMs || ts > (state.receivedMs || now) || ts > now ||
+      now - ts > MAX_INDEX_AGE_MS || !(recent.count > 0 && recent.low > 0 &&
+        Number.isFinite(recent.high) && recent.high >= recent.low)) {
+    return 'Waiting for a NIFTY update within 10s';
+  }
+  // A later index print can only veto a signal, never increase its score.
+  if (side === 'CE' ? recent.high < check.low : recent.low > check.high) {
+    return 'Index reversed after the option quote';
+  }
+  if (!(Number.isFinite(chart.dSpot1m) && sign * chart.dSpot1m > 0 &&
+        Number.isFinite(chart.dSpot5m) && sign * chart.dSpot5m > 0)) {
+    return 'Waiting for one- and five-minute NIFTY agreement';
+  }
+  return '';
+}
+
+// Both observations must independently pass the full contract filters.
+function entryConfirmation_(state, candidate, prior, now) {
+  const side = candidate.side;
+  const next = {build:BUILD_ID, symbol:state.symbol, expiry:state.expiry, side, strike:candidate.strike,
+    tickMs:state.tickMs, tsMs:now, ask:candidate.ask, volume:candidate.volume,
+    low:state.indexCheck ? state.indexCheck.low : state.spot,
+    high:state.indexCheck ? state.indexCheck.high : state.spot};
+  const reason = entryDirectionReason_(state, side, now);
+  if (reason) return {reason, next:null};
+  if (!(candidate.ask >= candidate.bid && candidate.bid > 0 && candidate.volume > 0)) {
+    return {reason:'Waiting for executable quotes and traded volume', next:null};
+  }
+  if (!prior || prior.build !== BUILD_ID || prior.symbol !== next.symbol || prior.expiry !== next.expiry ||
+      prior.side !== side || prior.strike !== next.strike || prior.tickMs !== state.previousTick ||
+      next.tickMs <= prior.tickMs || next.tickMs - prior.tickMs > MAX_CONFIRMATION_GAP_MS ||
+      prior.tsMs >= now || entryAgeReason_(prior.tickMs, prior.tsMs)) {
+    return {reason:'Waiting for another qualifying quote on the same contract', next};
+  }
+  if (!(side === 'CE' ? next.low > prior.high : next.high < prior.low)) {
+    return {reason:'Waiting for directional follow-through', next};
+  }
+  if (!(candidate.bid > prior.ask && candidate.volume > prior.volume)) {
+    return {reason:'Bid must clear the prior ask on rising volume', next};
+  }
+  return {reason:'', next:null};
+}
 
 function runPaperTradeEngine_(ss, cfg, props, state) {
   const openJson = props.getProperty(PROP_KEYS.PAPER_OPEN);
@@ -3827,6 +3927,12 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   }
 
   // 3. Look for new clean option buyer entry (Chop Hysteresis + Distinct-Tick Persistence + Anti-Chase Cooldown)
+  const blockedAge = entryAgeReason_(state.tickMs, Date.now());
+  if (blockedAge) {
+    props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
+    summary.reason = blockedAge;
+    return summary;
+  }
   if (state.indexCheck && !state.indexCheck.confirmed) {
     props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
     summary.reason = state.indexCheck.reason;
@@ -3963,35 +4069,17 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     }
   }
 
-  let persistCount = 0;
   const reason = inBan ? 'Exchange ban' :
-    state.nowMs - state.tickMs > 180000 ? 'Exchange quote stale at entry check' :
-    !state.tickSeconds || state.tickSeconds > 180 ? 'Waiting for consecutive fresh observations' :
+    !state.tickSeconds || state.tickSeconds > MAX_CONFIRMATION_GAP_MS/1000 ? 'Waiting for consecutive fresh observations' :
     !['ce','pe'].includes(state.conviction.verdictTone) ? 'No directional setup' :
     counterTrendBlocked ? 'Countertrend filter' : lateDayBlocked ? 'Late breakout or OI confirmation missing' :
     cooldownBlocked ? 'Re-entry cooldown' : chasePinBlocked ? 'Exhaustion or gamma pin' :
     state.conviction.topScore < reqScore ? 'Score below threshold' :
     state.conviction.edge < reqEdge ? 'Insufficient score gap' : '';
-  if (!reason) {
-    let prevSig = null;
-    try {
-      const rawSig = props.getProperty(PROP_KEYS.SIGNAL_STREAK);
-      prevSig = rawSig ? JSON.parse(rawSig) : null;
-    } catch (e) {}
-    const withinWindow = prevSig && prevSig.symbol === state.symbol && prevSig.expiry === state.expiry &&
-      prevSig.side === sideCand && state.tickMs > prevSig.tickMs && state.tickMs - prevSig.tickMs <= 180000 &&
-      nowMs - (prevSig.tsMs || 0) <= 180000;
-    persistCount = withinWindow ? (Number(prevSig.count) || 1) + 1 : 1;
-    props.setProperty(PROP_KEYS.SIGNAL_STREAK, JSON.stringify({
-      symbol: state.symbol, expiry: state.expiry, side: sideCand, count: persistCount, tsMs: nowMs, tickMs: state.tickMs,
-    }));
-  } else {
+  summary.reason = reason || entryDirectionReason_(state, sideCand, Date.now());
+  if (summary.reason) {
     props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
-  }
-
-  const confirmedSignal = persistCount >= 2 || wallBreak || state.conviction.topScore >= reqScore + 7;
-  summary.reason = reason || 'Awaiting a second qualifying exchange tick';
-  if (!reason && confirmedSignal) {
+  } else {
     const side = sideCand;
     const slopeOk = side === 'CE' ? (state.dSpot5m || 0) >= -5 * spotScale : (state.dSpot5m || 0) <= 5 * spotScale;
     const notOverextended = wallBreak || (side === 'CE' ? (state.dSpot5m || 0) <= 32 * spotScale : (state.dSpot5m || 0) >= -32 * spotScale);
@@ -4011,7 +4099,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
           c.regime === 'SHORT BUILD' ||
           c.spreadPct > cfg.maxSpreadPct ||
           c.ltp < 10 ||
-          c.tickLtpDelta == null || c.tickLtpDelta < 0 ||
+          !(c.tickLtpDelta > 0) ||
           (!wallBreak && (c.ivVsVwap || 0) <= -0.50 && (state.dStraddle5m || 0) <= 0)
         ) {
           return false;
@@ -4034,16 +4122,38 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       });
     summary.reason = !slopeOk ? 'Momentum against entry' : !notOverextended ? 'Move extended' :
       !wallClear ? 'Insufficient wall clearance' : !best ? 'No contract passed liquidity and risk limits' : '';
-    if (slopeOk && notOverextended && wallClear && best) {
+    if (summary.reason) {
       props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
+    } else {
+      let prior = null;
+      try { prior = JSON.parse(props.getProperty(PROP_KEYS.SIGNAL_STREAK) || 'null'); } catch (err) {}
+      const confirmation = entryConfirmation_(state, best, prior, Date.now());
+      if (confirmation.next) props.setProperty(PROP_KEYS.SIGNAL_STREAK, JSON.stringify(confirmation.next));
+      else props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
+      if (confirmation.reason) {
+        summary.reason = confirmation.reason;
+        return summary;
+      }
       const entryAsk = best.ask;
       const initBid = best.bid;
       const nextRow = Math.max(4, paperSh.getLastRow() + 1);
+      const decisionMs = Date.now();
+      summary.reason = entryDirectionReason_(state, side, decisionMs);
+      if (summary.reason) return summary;
+      if (Number(Utilities.formatDate(new Date(decisionMs), 'Asia/Kolkata', 'HHmm')) >= 1520) {
+        summary.reason = 'Outside entry hours';
+        return summary;
+      }
+      Object.assign(state.entryAudit, {entered:true, decisionMs, ageMs:decisionMs - state.tickMs,
+        side, strike:best.strike, priorTickMs:prior.tickMs, priorAsk:prior.ask, bid:best.bid,
+        volumeDelta:best.volume - prior.volume, priorAgeMs:prior.tsMs - prior.tickMs,
+        priorLow:prior.low, priorHigh:prior.high, dSpot1m:state.chartMetrics && state.chartMetrics.dSpot1m,
+        dSpot5m:state.symbol === 'NIFTY' ? state.chartMetrics.dSpot5m : state.dSpot5m});
       const tradeId = 'T-' + String(nextRow - 3).padStart(3, '0');
       const newPos = {
         tradeId: tradeId,
         rowIdx: nextRow,
-        entryTsMs: nowMs,
+        entryTsMs: decisionMs,
         symbol: state.symbol,
         expiry: state.expiry,
         side: best.side,
@@ -4059,7 +4169,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       };
       paperSh.getRange(nextRow, 1, 1, 14).setValues([[
         tradeId,
-        "'" + state.istNowStr,
+        "'" + formatIstTime_(new Date(decisionMs)),
         state.symbol,
         best.side,
         newPos.contract,

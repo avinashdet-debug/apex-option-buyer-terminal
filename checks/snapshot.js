@@ -84,6 +84,36 @@ if (b.sourceQuote) {
     [b.symbol, b.expiry, records.timestamp, spot, atm.strikePrice, atm.CE.lastPrice, atm.PE.lastPrice, premium]);
   assert.equal(q.ageMs, q.receivedMs - tick);
   assert.ok(q.ageMs >= 0);
+  assert.equal(Boolean(gas.entryAgeReason_(tick, q.receivedMs)), q.ageMs > 30000);
+  if (b.chainSource) {
+    const {selected, publications} = b.chainSource;
+    assert.equal(publications[selected], q.timestamp);
+    const times = Object.values(publications).filter(Boolean).map(gas.parseNseTimestamp_);
+    assert.equal(Math.max(...times), tick);
+  }
+  if (b.symbol === 'NIFTY') {
+    const chart = b.chartMetrics;
+    const latest = b.entryIndex;
+    const latestMs = latest && gas.parseNseTimestamp_(latest.timestamp);
+    if (latest) assert.ok(tick <= latestMs && latestMs <= q.receivedMs && latest.count > 0);
+    const strikes = filtered.data.map(r => Number(r.strikePrice));
+    const indexCheck = gas.confirmNiftyAtm_(chart, records.timestamp, strikes, atmIndex);
+    const state = {symbol:b.symbol, expiry:b.expiry, tickMs:tick, receivedMs:q.receivedMs,
+      indexCheck, chartMetrics:chart, entryIndex:latest};
+    for (const side of ['CE','PE']) {
+      const leg = atm[side];
+      const candidate = {side, strike:atm.strikePrice, ask:leg.sellPrice1, bid:leg.buyPrice1,
+        volume:leg.totalTradedVolume};
+      const result = gas.entryConfirmation_(state, candidate, null, q.receivedMs);
+      assert.ok(result.reason, 'A single tick must never authorize an entry');
+      const sign = side === 'CE' ? 1 : -1;
+      const supports = q.ageMs <= 30000 && indexCheck.confirmed && latest &&
+        q.receivedMs - latestMs <= 10000 && sign * chart.dSpot1m > 0 && sign * chart.dSpot5m > 0 &&
+        (side === 'CE' ? latest.high >= indexCheck.low : latest.low <= indexCheck.high);
+      const liquid = candidate.ask >= candidate.bid && candidate.bid > 0 && candidate.volume > 0;
+      assert.equal(Boolean(result.next), Boolean(supports && liquid), side + ' confirmation status');
+    }
+  }
   console.log('Raw NSE and processed chain agree on', q.timestamp, q.strike, q.call, q.put, q.total,
     'age at fetch', q.ageMs, 'ms');
 }

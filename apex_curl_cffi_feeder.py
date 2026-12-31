@@ -336,6 +336,29 @@ def _extract_constituents(raw_mw: dict | None, index_label: str) -> dict | None:
     }
 
 
+def entry_index_range(chart: dict | None, quote: dict) -> dict | None:
+    """Last index second known by chain receipt. Only a veto, never a scoring input."""
+    if not chart or chart.get("identifier") != "NIFTY 50":
+        return None
+    end = quote["receivedMs"] + 19_800_000
+    start = end - quote["ageMs"]
+    last = None
+    prices = []
+    for p in reversed(chart.get("grapthData") or []):
+        if not isinstance(p, (list, tuple)) or len(p) < 2 or (len(p) > 2 and p[2] != "NM"):
+            continue
+        stamp = int(p[0])
+        if stamp < start or (last is not None and stamp < last):
+            break
+        if stamp <= end and p[1] and float(p[1]) > 0:
+            last = stamp
+            prices.append(float(p[1]))
+    if not prices:
+        return None
+    return {"timestamp": datetime.fromtimestamp(last / 1000, timezone.utc).strftime("%d-%b-%Y %H:%M:%S"),
+            "low": min(prices), "high": max(prices), "count": len(prices)}
+
+
 def _extract_chart_metrics(raw_chart: dict | None, asof: datetime) -> dict | None:
     """NSE chart epochs encode the IST wall clock as UTC. Match the chain's session."""
     wall = asof.astimezone(IST).replace(tzinfo=timezone.utc)
@@ -375,9 +398,9 @@ def _extract_chart_metrics(raw_chart: dict | None, asof: datetime) -> dict | Non
                 best_px = px
             elif ts > target:
                 break
-        return best_px if best_diff <= 30_000 and target >= first_ts else None
+        return best_px if best_diff <= (5_000 if ms_back == 60_000 else 30_000) and target >= first_ts else None
 
-    ref5, ref15 = _px_at_offset(300_000), _px_at_offset(900_000)
+    ref1, ref5, ref15 = _px_at_offset(60_000), _px_at_offset(300_000), _px_at_offset(900_000)
 
     def _window_er(ms_back: int) -> tuple[float, float, int]:
         cutoff = last_ts - ms_back
@@ -413,6 +436,7 @@ def _extract_chart_metrics(raw_chart: dict | None, asof: datetime) -> dict | Non
         "orbReady": orb_ready,
         "orb15High": round(orb_high, 2),
         "orb15Low": round(orb_low, 2),
+        "dSpot1m": round(curr_px - ref1, 2) if ref1 is not None else None,
         "dSpot5m": round(curr_px - ref5, 2) if ref5 is not None else None,
         "dSpot15m": round(curr_px - ref15, 2) if ref15 is not None else None,
         "er15m": round(er15, 4),
@@ -1398,6 +1422,73 @@ class NseCurlClient:
             return next((v for t, v in reversed(samples)
                          if t + timedelta(seconds=59 if v[field].count(":") == 1 else 0) <= asof), None)
 
+    @staticmethod
+    def _validated_chain(raw_oc: dict, sym: str, expiry: str, received_ms: int) -> tuple:
+        source_quote = capture_nse_quote(raw_oc, sym, expiry, received_ms)
+        if source_quote["ageMs"] < 0:
+            raise ValueError("Future exchange time")
+        spot = float((raw_oc.get("records") or {}).get("underlyingValue") or 0)
+        f_rows = (raw_oc.get("filtered") or {}).get("data") or (raw_oc.get("records") or {}).get("data") or []
+        if not f_rows or not (raw_oc.get("records") or {}).get("timestamp"):
+            raise RuntimeError(f"Incomplete NSE option chain for {sym}")
+        asof = exchange_datetime(source_quote["timestamp"])
+        if not asof:
+            raise ValueError("Unknown option-chain timestamp")
+        # Keep the full expiry for max pain, walls, signed changes in OI and GEX.
+        # Only the visible ladder and detailed history are cropped by Apps Script.
+        target_strikes = {_strike_key(r["strikePrice"]) for r in f_rows}
+        if len(target_strikes) != len(f_rows):
+            raise ValueError("Duplicate NSE strikes")
+        numeric_expiry = datetime.strptime(expiry, "%d-%b-%Y").replace(tzinfo=IST).strftime("%d-%m-%Y")
+        for side in ("CE", "PE"):
+            for row in f_rows:
+                leg = row.get(side) or {}
+                if not leg:
+                    if not row.get("CE") and not row.get("PE"):
+                        raise ValueError("Empty strike")
+                    continue
+                if (leg.get("underlying") != sym or leg.get("expiryDate") not in (expiry, numeric_expiry)
+                        or leg.get("strikePrice") != row["strikePrice"]):
+                    raise ValueError("Wrong contract in NSE chain")
+                if not all(isinstance(leg.get(k), (float, int)) and math.isfinite(leg[k])
+                           for k in ("openInterest", "changeinOpenInterest", "totalTradedVolume")):
+                    raise ValueError("Missing NSE totals")
+                value = leg.get("underlyingValue")
+                if value is not None and float(value) != spot:
+                    raise ValueError("Inconsistent spot within the NSE chain")
+                if leg.get("optionType") not in (None, side):
+                    raise ValueError("Inconsistent option side within the NSE chain")
+            totals = (raw_oc.get("filtered") or {}).get(side) or {}
+            for key, field in (("totOI", "openInterest"), ("totVol", "totalTradedVolume")):
+                if totals.get(key) is None or sum(int((r.get(side) or {}).get(field) or 0) for r in f_rows) != int(totals[key]):
+                    raise ValueError(f"NSE {side} {key} does not match the full chain")
+
+        return raw_oc, source_quote, asof, f_rows, target_strikes
+
+    def _fresh_chain(self, path: str, sym: str, expiry: str) -> tuple:
+        """One optional second publication check. No price merging or re-dating."""
+        result = None
+        host_used = None
+        clocks = {}
+        for host in ("www.nseindia.in", "www.nseindia.com"):
+            if result and result[1]["ageMs"] < 25_000:
+                break
+            try:
+                raw = self.get_json(f"https://{host}{path}&_={time.time_ns() // 1_000_000}",
+                                    timeout=2.0 if result else 6.0, referer=f"https://{host}/option-chain")
+                received_ms = time.time_ns() // 1_000_000
+                candidate = self._validated_chain(raw, sym, expiry, received_ms)
+                clocks[host] = candidate[1]["timestamp"]
+                if result is None or candidate[2] > result[2]:
+                    result = candidate
+                    host_used = host
+            except FEED_ERRORS as exc:
+                clocks[host] = None
+                logger.warning("Option chain unavailable from %s (%s)", host, type(exc).__name__)
+        if result is None:
+            raise RuntimeError("No valid NSE expiry snapshot")
+        return result, {"selected": host_used, "publications": clocks}
+
     def fetch_bundle(
         self,
         symbol: str = "NIFTY",
@@ -1645,36 +1736,10 @@ class NseCurlClient:
             except FEED_ERRORS as err:
                 logger.debug("Chart unavailable for %s (%s)", name, type(err).__name__)
 
-        # A stable request URL can serve the previous publication for an extra
-        # minute. Request the current chain once. Only records.timestamp dates it.
-        raw_oc = self.get_json(f"{oc_url}&_={time.time_ns() // 1_000_000}")
-        received_ms = time.time_ns() // 1_000_000
-        source_quote = capture_nse_quote(raw_oc, sym, expiry, received_ms)
-        spot = float((raw_oc.get("records") or {}).get("underlyingValue") or 0)
-        f_rows = (raw_oc.get("filtered") or {}).get("data") or (raw_oc.get("records") or {}).get("data") or []
-        if not f_rows or not (raw_oc.get("records") or {}).get("timestamp"):
-            raise RuntimeError(f"Incomplete NSE option chain for {sym}")
-        asof = exchange_datetime(source_quote["timestamp"])
-        if not asof:
-            raise ValueError("Unknown option-chain timestamp")
-        # Keep the full expiry for max pain, walls, signed changes in OI and GEX.
-        # Only the visible ladder and detailed history are cropped by Apps Script.
-        target_strikes = {_strike_key(r["strikePrice"]) for r in f_rows}
-        if len(target_strikes) != len(f_rows):
-            raise ValueError("Duplicate NSE strikes")
-        for side in ("CE", "PE"):
-            for row in f_rows:
-                leg = row.get(side) or {}
-                value = leg.get("underlyingValue")
-                if value is not None and float(value) != spot:
-                    raise ValueError("Inconsistent spot within the NSE chain")
-                if leg.get("optionType") not in (None, side):
-                    raise ValueError("Inconsistent option side within the NSE chain")
-            totals = (raw_oc.get("filtered") or {}).get(side) or {}
-            for key, field in (("totOI", "openInterest"), ("totVol", "totalTradedVolume")):
-                if totals.get(key) is None or sum(int((r.get(side) or {}).get(field) or 0) for r in f_rows) != int(totals[key]):
-                    raise ValueError(f"NSE {side} {key} does not match the full chain")
-
+        # Keep all measurements, premiums and totals from the same response.
+        primary, choice = self._fresh_chain(oc_url, sym, expiry)
+        raw_oc, source_quote, asof, f_rows, target_strikes = primary
+        spot = source_quote["spot"]
         chart_metrics = _extract_chart_metrics(charts.get(chart_idx), asof)
         vix_metrics = _extract_chart_metrics(charts.get("INDIA VIX"), asof)
         constituents = self._asof(("breadth", idx_name), constituents, asof)
@@ -1752,6 +1817,8 @@ class NseCurlClient:
             "contractInfo": contract_info,
             "optionChain": option_chain,
             "sourceQuote": source_quote,
+            "chainSource": choice,
+            "entryIndex": entry_index_range(charts.get(chart_idx), source_quote) if sym == "NIFTY" else None,
             "fullChain": True,
             "allIndices": all_indices,
             "marketStatus": market_status,
