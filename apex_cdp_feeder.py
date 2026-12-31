@@ -325,7 +325,8 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     cfg.futIdx ? fetchJson('/api/liveEquity-derivatives?index=' + encodeURIComponent(cfg.futIdx)).catch(() => null) : Promise.resolve(null),
     fetchJson('/api/NextApi/apiClient/OptionGreekApi?functionName=getOptionGreekTableData&symbol=' + encodeURIComponent(cfg.symbol) + '&params=expiryDate=' + encodeURIComponent(expiry)).catch(() => null),
     cfg.idxName ? fetchJson('/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol=' + encodeURIComponent(cfg.idxName)).catch(() => null) : Promise.resolve(null),
-    needChart ? fetchJson('/api/chart-databyindex-dynamic?index=' + encodeURIComponent(cfg.idxName)).catch(() => null) : Promise.resolve(null),
+    needChart ? fetchJson('/api/chart-databyindex-dynamic?index=' + encodeURIComponent(cfg.idxName) +
+      (cfg.symbol === 'NIFTY' ? '&_=' + Date.now() : '')).catch(() => null) : Promise.resolve(null),
     needVix ? fetchJson('/api/chart-databyindex-dynamic?index=INDIA%20VIX').catch(() => null) : Promise.resolve(null),
     needPreOpen ? fetchJson('/api/market-data-pre-open?key=FO').catch(() => null) : Promise.resolve(null),
     fetchJson('/api/live-analysis-oi-spurts-contracts?type=option').catch(() => null),

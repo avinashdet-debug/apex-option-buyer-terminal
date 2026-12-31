@@ -1632,8 +1632,12 @@ class NseCurlClient:
                 charts[name] = cached[1]
                 continue
             try:
-                raw = self.get_json("/api/chart-databyindex-dynamic?index=" + urllib.parse.quote(name),
-                                    timeout=12.0, referer="https://www.nseindia.in/")
+                chart_url = "/api/chart-databyindex-dynamic?index=" + urllib.parse.quote(name)
+                # A cached chart can end before the chain timestamp. Preserve the
+                # existing poll cadence and only date observations by NSE prints.
+                if name == "NIFTY 50":
+                    chart_url += f"&_={time.time_ns() // 1_000_000}"
+                raw = self.get_json(chart_url, timeout=12.0, referer="https://www.nseindia.in/")
                 if raw.get("grapthData") and raw.get("identifier") == name:
                     charts[name] = raw
                     with self._cache_lock:
