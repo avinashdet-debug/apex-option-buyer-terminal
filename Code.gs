@@ -6,7 +6,7 @@
  *   1. Receives live 30-second snapshots from Chrome Debugging CDP Bridge via
  *      Web App doPost(e), OR fetches directly via UrlFetchApp / Sidebar loop.
  *   2. Computes exact Black-Scholes-Merton Greeks (Delta, Gamma, Theta, Vega),
- *      Gamma/Theta Efficiency, Dealer Net GEX, Gamma Flip, Max Pain, 30s/1m/5m
+ *      Gamma/Theta Efficiency, Dealer Net GEX, Gamma Flip, Max Pain, tick/5m/15m
  *      velocities, Short-Covering Squeezes, Orderbook Imbalance, and 6-Pillar
  *      Composite Option Buyer Conviction Scores (CE vs PE).
  *   3. Sheet views, paper journal, session archive, performance report and sidebar.
@@ -51,7 +51,7 @@ const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
 // Allow a full session at the minimum 10 s interval, including the closing tick.
 const MAX_TAPE_ROWS = 2400;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
-const BUILD_ID = '2026.12.31-r1';
+const BUILD_ID = '2026.12.31-r2';
 const TERMINAL_COL_WIDTHS = [161, 107, 79, 75, 92, 90, 78, 122, 88, 94, 97, 101, 81, 138];
 const PAPER_TITLE = 'APEX   /   PAPER JOURNAL     •     Entry at ask, exit at bid     •     Trailing, reversal, time and loss limits     •     Before costs';
 const PERF_TITLE = 'APEX   /   PAPER PERFORMANCE';
@@ -116,7 +116,7 @@ const NSE_FO_HOLIDAYS = {
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('⚡ APEX Option Buyer')
-    .addItem('🎛️ Open Live Terminal Sidebar (30s)', 'showTerminalSidebar')
+    .addItem('🎛️ Open Live Terminal Sidebar', 'showTerminalSidebar')
     .addItem('🔄 Refresh Now (Direct GAS Fetch)', 'runManualRefresh')
     .addSeparator()
     .addItem('⏱️ Enable 1-Min Background Trigger', 'enableBackgroundTrigger')
@@ -416,7 +416,7 @@ function startFreshDaySession_(targetYmd) {
   if (tapeSh) {
     const lastR = tapeSh.getLastRow();
     if (lastR >= 3) {
-      tapeSh.getRange(3, 1, lastR - 2, 23).clearContent().setBackground(null);
+      tapeSh.getRange(3, 1, lastR - 2, tapeSh.getMaxColumns() >= 26 && tapeSh.getRange('X2').getValue() === TICK_HEADERS[0] ? 26 : 23).clearContent().setBackground(null);
     }
   }
   if (paperSh) {
@@ -450,7 +450,7 @@ function startFreshDaySession_(targetYmd) {
     ]);
     const resetPillars = [
       ['1. Short-Covering & Squeeze Fuel', '25%', '', '', '', '', 'Waiting for live 09:15 IST snapshot'],
-      ['2. 30s Velocity & Spot/Fut Momentum', '20%', '', '', '', '', '--'],
+      ['2. Spot & futures momentum', '20%', '', '', '', '', '--'],
       ['3. Orderbook Imbalance & Vol Burst', '15%', '', '', '', '', '--'],
       ['4. Dealer GEX & OI Wall Clearance', '15%', '', '', '', '', '--'],
       ['5. IV Skew & Gamma/Theta Efficiency', '15%', '', '', '', '', '--'],
@@ -465,7 +465,7 @@ function startFreshDaySession_(targetYmd) {
     termSh.getRange('A29:N29').setValue('💼 PAPER ENGINE: FLAT | Contract: -- | Entry: 0 | Bid: 0 | Live MTM: Rs 0');
     const r30 = termSh.getRange('A30:N30');
     if (!termSh.getRange('A30').isPartOfMerge()) r30.merge();
-    r30.setWrap(true).setVerticalAlignment('middle').setValue('🔎 LIVE 30s DECODER | Fresh session ready — waiting for 09:15 IST open...\n🧠 DEEP NSE INTEL | D-1 EOD FII/DII baseline & live flows will load on first tick');
+    r30.setWrap(true).setVerticalAlignment('middle').setValue('🔎 LIVE TICK DECODER | Fresh session ready — waiting for 09:15 IST open...\n🧠 DEEP NSE INTEL | D-1 EOD FII/DII baseline & live flows will load on first tick');
     termSh.setRowHeight(30, 72);
   }
   const chainSh = ss.getSheetByName(SHEET_NAMES.CHAIN);
@@ -754,7 +754,7 @@ function buildTapeSheet_(sh) {
   sh.setTabColor('#0284c7');
   sh.getRange('A1:W1')
     .merge()
-    .setValue('📈 30-SECOND HIGH-FREQUENCY SMART-MONEY & OPTION BUYER FLOW TAPE (CHRONOLOGICAL)')
+    .setValue('📈 APEX FLOW TAPE   /   Changes since previous NSE observation')
     .setBackground('#0f172a')
     .setFontColor('#f8fafc')
     .setFontWeight('bold')
@@ -779,9 +779,9 @@ function buildTapeSheet_(sh) {
     'Max Pain',
     'CE Score',
     'PE Score',
-    '30s Spot Δ',
-    '30s Straddle Δ',
-    '30s NetChgOI Δ',
+    'Spot Δ',
+    'ATM Δ',
+    'Net ChgOI Δ',
     'Verdict / Signal',
   ];
   sh.getRange(2, 1, 1, headers.length)
@@ -796,6 +796,9 @@ function buildTapeSheet_(sh) {
   sh.setColumnWidth(2, 105);
   sh.setColumnWidth(3, 145);
   sh.setColumnWidth(23, 220);
+  if (sh.getMaxColumns() < 26) sh.insertColumnsAfter(sh.getMaxColumns(),26-sh.getMaxColumns());
+  sh.getRange('X2:Z2').setValues([TICK_HEADERS]).setBackground('#1e293b').setFontColor('#e2e8f0').setFontWeight('bold').setFontSize(9);
+  sh.setColumnWidths(24,3,112);
 }
 
 function buildPaperSheet_(sh) {
@@ -870,7 +873,7 @@ function buildRadarSheet_(sh) {
     .setFontSize(10);
 
   const radarHeaders = [
-    'Rank', 'Side', 'Strike', 'LTP', 'Spread%', 'IV%', 'Delta', 'Gamma', 'Theta/hr', 'Γ/|Θ|', '30s Δ', 'Buyer Score & Catalyst',
+    'Rank', 'Side', 'Strike', 'LTP', 'Spread%', 'IV%', 'Delta', 'Gamma', 'Theta/hr', 'Γ/|Θ|', 'Tick Δ', 'Buyer Score & Catalyst',
   ];
   sh.getRange(3, 1, 1, 12)
     .setValues([radarHeaders])
@@ -951,7 +954,7 @@ function buildChainSheet_(sh) {
   sh.setTabColor('#0d9488');
   sh.getRange('A1:AK1')
     .merge()
-    .setValue('📊 LIVE INSTITUTIONAL OPTION CHAIN MATRIX (ATM ± 20 STRIKES | GREEKS + GEX + 30s DELTA + BUYER SCORE)')
+    .setValue('📊 LIVE INSTITUTIONAL OPTION CHAIN MATRIX (ATM ± 20 STRIKES | GREEKS + GEX + TICK DELTA + BUYER SCORE)')
     .setBackground('#0f172a')
     .setFontColor('#f8fafc')
     .setFontWeight('bold')
@@ -959,7 +962,7 @@ function buildChainSheet_(sh) {
 
   const headers = [
     // CALLS (16 cols: A..P)
-    'CE Regime', 'CE Score', 'CE 30s Δ', 'CE Spread%', 'CE Bid/Ask Qty', 'CE Γ/|Θ|',
+    'CE Regime', 'CE Score', 'CE Tick Δ', 'CE Spread%', 'CE Bid/Ask Qty', 'CE Γ/|Θ|',
     'CE Theta/d', 'CE Gamma', 'CE Delta', 'CE IV%', 'CE Vol/OI', 'CE Volume',
     'CE ChgOI', 'CE OI', 'CE LTP', 'CE Chg%',
     // CENTER (5 cols: Q..U)
@@ -967,7 +970,7 @@ function buildChainSheet_(sh) {
     // PUTS (16 cols: V..AK)
     'PE Chg%', 'PE LTP', 'PE OI', 'PE ChgOI', 'PE Volume', 'PE Vol/OI',
     'PE IV%', 'PE Delta', 'PE Gamma', 'PE Theta/d', 'PE Γ/|Θ|',
-    'PE Bid/Ask Qty', 'PE Spread%', 'PE 30s Δ', 'PE Score', 'PE Regime',
+    'PE Bid/Ask Qty', 'PE Spread%', 'PE Tick Δ', 'PE Score', 'PE Regime',
   ];
 
   sh.getRange(2, 1, 1, headers.length)
@@ -1000,7 +1003,7 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   // Row 1: Main Title
   sh.getRange('A1:N1')
     .merge()
-    .setValue('⚡ APEX NSE LIVE OPTION BUYER TERMINAL — GREEKS, DEALER GEX, SQUEEZE & 30s FLOW ENGINE')
+    .setValue('⚡ APEX NSE LIVE OPTION BUYER TERMINAL — GREEKS, DEALER GEX, SQUEEZE & TICK FLOW ENGINE')
     .setBackground('#090d16')
     .setFontColor('#f8fafc')
     .setFontWeight('bold')
@@ -1118,7 +1121,7 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
   sh.getRange('G14:N19').setWrap(true).setVerticalAlignment('middle');
   const pillarNames = [
     ['1. Short-Covering & Squeeze Fuel', '25%', '', '', '', '', '--'],
-    ['2. 30s Velocity & Spot/Fut Momentum', '20%', '', '', '', '', '--'],
+    ['2. Spot & futures momentum', '20%', '', '', '', '', '--'],
     ['3. Orderbook Imbalance & Vol Burst', '15%', '', '', '', '', '--'],
     ['4. Dealer GEX & OI Wall Clearance', '15%', '', '', '', '', '--'],
     ['5. IV Skew & Gamma/Theta Efficiency', '15%', '', '', '', '', '--'],
@@ -1141,7 +1144,7 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
 
   sh.getRange('A22:N22').setValues([[
     'Side', 'Rank', 'Strike', 'LTP', 'Bid / Ask', 'Spread%', 'IV%', 'Delta',
-    'Gamma', 'Theta/hr', 'Γ/|Θ|', '30s Δ', '1-Lot Cost', 'Score & Signal',
+    'Gamma', 'Theta/hr', 'Γ/|Θ|', 'Tick Δ', '1-Lot Cost', 'Score & Signal',
   ]]).setBackground('#1e293b').setFontColor('#ffffff').setFontWeight('bold').setFontSize(9);
 
   const emptyPicks = [];
@@ -1158,7 +1161,7 @@ function buildTerminalSheet_(sh, radarSh, tapeSh) {
     .setFontSize(9);
   sh.getRange('A30:N30')
     .merge()
-    .setValue('🔎 LIVE 30s DECODER | Waiting for 09:15 IST live snapshot...\n🧠 DEEP NSE INTEL | Institutional baseline, ORB, IV-VWAP & live flows appear here')
+    .setValue('🔎 LIVE TICK DECODER | Waiting for 09:15 IST live snapshot...\n🧠 DEEP NSE INTEL | Institutional baseline, ORB, IV-VWAP & live flows appear here')
     .setBackground('#0f172a')
     .setFontColor('#38bdf8')
     .setFontWeight('bold')
@@ -1335,7 +1338,7 @@ function rebuildTerminalCharts_(sh, radarSh, perf) {
       .setOption('height', 350)
       .build();
 
-    // 3. Dark Institutional 30s Buyer Conviction Timeline (Bottom)
+    // 3. Dark Institutional Tick Buyer Conviction Timeline (Bottom)
     const tapeChart = sh.newChart()
       .setChartType(Charts.ChartType.LINE)
       .addRange(perf.getRange('K2:M' + (MAX_TAPE_ROWS + 2)))
@@ -1513,12 +1516,21 @@ function rebuildTimeline_(ss, rows) {
 }
 
 function journalCheck_(ss) {
-  const raw = readRows_(ss.getSheetByName(SHEET_NAMES.TAPE), 3, 23);
+  const tape = ss.getSheetByName(SHEET_NAMES.TAPE);
+  const raw = readRows_(tape, 3, tape.getMaxColumns() >= 26 && tape.getRange('X2').getValue() === TICK_HEADERS[0] ? 26 : 23);
   const trades = readRows_(ss.getSheetByName(SHEET_NAMES.PAPER), 4, 14);
   const archive = readRows_(ss.getSheetByName(SHEET_NAMES.LEARN), 3, 14);
   const body = JSON.stringify([raw, trades, archive]);
   const checksum = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, body, Utilities.Charset.UTF_8));
-  return { checksum, raw: raw.length, distinct: distinctTicks_(raw).length, paper: trades.length, archived: archive.length };
+  let mismatches = 0, priorDeltas = 0;
+  if (raw.length && raw[0].length >= 26) {
+    const changes = tapeTiming_(raw);
+    raw.forEach((row,i) => {
+      if (row[25] !== '') priorDeltas++;
+      if (row[23] !== '' && (row[23] !== changes[i][1] || row[20] !== changes[i][0] || row[24] !== changes[i][2])) mismatches++;
+    });
+  }
+  return { checksum, mismatches, priorDeltas, raw: raw.length, distinct: distinctTicks_(raw).length, paper: trades.length, archived: archive.length };
 }
 
 // Return only operational metadata. Do not return settings or ledger contents.
@@ -1526,6 +1538,14 @@ function layoutStatus_(ss) {
   const terminal = ss.getSheetByName(SHEET_NAMES.TERMINAL);
   const perf = ss.getSheetByName(SHEET_NAMES.PERF);
   const report = reportFromSheets_(ss);
+  const tape = ss.getSheetByName(SHEET_NAMES.TAPE);
+  const count = Math.min(2,Math.max(0,tape.getLastRow()-2));
+  const state = JSON.parse(PropertiesService.getScriptProperties().getProperty(PROP_KEYS.LAST_STATE) || '{}');
+  const tail = count && tape.getRange('X2').getValue() === TICK_HEADERS[0]
+    ? tape.getRange(tape.getLastRow()-count+1,1,count,25).getValues().map(r=>({
+        cycle:r[0], time:tickClock_(r[2]), symbol:r[3], spot:r[4], strike:r[8], atm:r[9],
+        ce:r[17],pe:r[18],spotDelta:r[19],atmDelta:r[20],gap:r[23],age:r[24]
+      })) : [];
   const charts = terminal.getCharts().map(c => ({
     title: c.getOptions().get('title'),
     subtitle: c.getOptions().get('subtitle'),
@@ -1537,6 +1557,11 @@ function layoutStatus_(ss) {
   let timeline = 0;
   if (ready && perf.getLastRow() >= 3) timeline = perf.getRange(3,11,perf.getLastRow()-2,1).getValues().filter(r => r[0] !== '').length;
   return {ok:true, revision:BUILD_ID, info, charts, timeline, installed:!!ready,
+    alignment:{tail, quote:{cycle:state.cycle, nse:state.nseTimestamp, sync:state.istNowStr,
+      strike:state.atmStrike, call:state.atmCallLtp, put:state.atmPutLtp, atm:state.atmStraddle,
+      delta:state.dAtmTick, gap:state.tickSeconds, age:state.ageAtSync, revision:state.revision},
+      spot:terminal.getRange('B6').getDisplayValue(), atm:terminal.getRange('D8').getDisplayValue(),
+      sync:terminal.getRange('L2').getDisplayValue(), tapeHeaders:tape.getRange('T2:Z2').getDisplayValues()[0]},
     performance: { days:report.daily.length, trades:report.count, wins:report.wins, pnl:report.pnl, drawdown:report.drawdown, share:report.share },
     labels: ready ? ['A3','C3','E3','G3','A5','C5','E5','G5'].map(a => perf.getRange(a).getDisplayValue()) : [],
     widths: TERMINAL_COL_WIDTHS.map((w,i) => terminal.getColumnWidth(i+1)),
@@ -2318,7 +2343,7 @@ function validateSnapshot_(payload, cfg, now, prev, eodWindow) {
   const istDay = (ms) => Math.floor((ms + 19800000) / 86400000);
   const age = now.getTime() - tickMs;
   if (istDay(tickMs) !== istDay(now.getTime()) || istDay(expiryMs) < istDay(tickMs) ||
-      age < -60000 || age > (eodWindow ? 300000 : 180000)) {
+      age < 0 || age > (eodWindow ? 300000 : 180000)) {
     return { ok: false, error: 'Stale or future NSE tick' };
   }
   if (prev && prev.symbol === symbol && prev.expiry === expiry) {
@@ -2348,6 +2373,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   if (props.getProperty(PROP_KEYS.ACTIVE_SESSION_DAY) !== todayIst) {
     startFreshDaySession_(todayIst);
   }
+  const migrated = ensureTickLayout_(ss, props);
   const oc = payload.optionChain || {};
   const records = oc.records || {};
   const filtered = oc.filtered || {};
@@ -2404,24 +2430,15 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const atmRow = sortedRows[atmIdx] || {};
   const atmCe = atmRow.CE || {};
   const atmPe = atmRow.PE || {};
-  const atmStraddle = atmCe.lastPrice > 0 && atmPe.lastPrice > 0
-    ? Number(atmCe.lastPrice) + Number(atmPe.lastPrice) : 0;
+  const atmStraddle = premiumSum_(atmCe.lastPrice, atmPe.lastPrice);
   const syntheticSpot =
     atmCe.lastPrice > 0 && atmPe.lastPrice > 0 ? atmStrike + Number(atmCe.lastPrice) - Number(atmPe.lastPrice) : spot;
 
-  // Previous 30s / distinct-tick / 1m / 5m snapshot history from CacheService
-  const history = loadHistoryCache_(symbol).filter((h) => h.expiry === expiry && h.day === todayIst);
+  const tickMs = parseNseTimestamp_(nseTimestamp);
+  const history = exchangeHistory_(loadHistoryCache_(symbol), expiry, todayIst, tickMs);
   const prevSnap = history.length ? history[history.length - 1] : null;
-  let prevDistinct = prevSnap;
-  for (let i = history.length - 1; i >= 0; i--) {
-    if (history[i].nseTimestamp && history[i].nseTimestamp !== nseTimestamp) {
-      prevDistinct = history[i];
-      break;
-    }
-  }
-  const snap1m = findSnapshotAge_(history, 60000);
-  const snap5m = findSnapshotAge_(history.filter((h) => h.strikes), 300000, 120000);
-  const snap15m = findSnapshotAge_(history, 900000, 240000);
+  const snap5m = findSnapshotAge_(history.filter(h => h.strikes), tickMs, 300000, 90000);
+  const snap15m = findSnapshotAge_(history, tickMs, 900000, 120000);
 
   // Use exact option-parity synthetic forward for this expiry (NEVER far-month futures!)
   // With synthetic forward F = K + CE - PE, Black-76 uses r = 0 so ATM Delta = ~0.50 accurately!
@@ -2448,7 +2465,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const enriched = sortedRows.map((row) => {
     const K = Number(row.strikePrice);
     const kStr = String(K);
-    const prevK = prevDistinct && prevDistinct.strikes ? prevDistinct.strikes[kStr] : null;
+    const prevK = prevSnap && prevSnap.strikes ? prevSnap.strikes[kStr] : null;
     const prev5K = snap5m && snap5m.strikes ? snap5m.strikes[kStr] : null;
     const ce = analyzeLeg_(
       row.CE, 'CE', K, spot, S_eff, tte.years, rRate, lotSize,
@@ -2528,21 +2545,12 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   }
   props.setProperty(PROP_KEYS.LAST_WALLS, JSON.stringify({ symbol, expiry, callWall: callWall.strike, putWall: putWall.strike }));
 
-  // Forward-ATM strike (closest to S_eff) eliminates synthetic Spot-vs-Forward strike-snap straddle jumps
-  const fwdAtmIdx = findClosestIndex_(strikeList, S_eff);
-  const fwdAtmRow = enriched[fwdAtmIdx] || enriched[atmIdx] || {};
-  const fwdAtmStrike = fwdAtmRow.strike || atmStrike;
-  const fwdExtrinsic =
-    fwdAtmRow.ce && fwdAtmRow.pe && fwdAtmRow.ce.ltp > 0 && fwdAtmRow.pe.ltp > 0
-      ? 2 * Math.min(fwdAtmRow.ce.ltp, fwdAtmRow.pe.ltp)
-      : atmStraddle;
   const avgAtmIv = 0.5 * ((Number(fallbackCeIv) || 0) + (Number(fallbackPeIv) || 0));
 
-  // Distinct-tick + 30s + 5m + 15m aggregate deltas (skip pre-open stale Fut=0 & Straddle=0 chain)
-  const nowMs = Date.now();
+  // Distinct-tick + 5m + 15m aggregate deltas (skip pre-open stale Fut=0 & Straddle=0 chain)
   const hasMappedFut = Boolean(FUT_INDEX_MAP[symbol]);
   const isValidLiveChain = spot > 0 && atmStraddle > 0 && avgAtmIv > 0 && (!hasMappedFut || futObj.ltp > 0);
-  const isFreshNseTick = isValidLiveChain && (!prevSnap || !prevSnap.nseTimestamp || prevSnap.nseTimestamp !== nseTimestamp);
+  const isFreshNseTick = isValidLiveChain && (!prevSnap || tickMs > prevSnap.tsMs);
   let dayOpenSpot = chartMetrics && chartMetrics.sessionOpen > 0 ? Number(chartMetrics.sessionOpen) : 0;
   if (!dayOpenSpot) {
     try {
@@ -2561,51 +2569,55 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     }
   }
   const adaptiveParams = getAdaptiveParams_(props);
-  const dSpot30s = prevDistinct ? spot - prevDistinct.spot : 0;
-  const dSpot1m = snap1m ? spot - snap1m.spot : dSpot30s;
-  const dSpot5m = snap5m
-    ? spot - snap5m.spot
-    : (chartMetrics && chartMetrics.dSpot5m != null ? Number(chartMetrics.dSpot5m) : dSpot1m);
-  const dSpot15m = snap15m
-    ? spot - snap15m.spot
-    : (chartMetrics && chartMetrics.dSpot15m != null ? Number(chartMetrics.dSpot15m) : dSpot5m);
-  const dFut30s = prevSnap && futObj.ltp > 0 && prevSnap.futLtp > 0 ? futObj.ltp - prevSnap.futLtp : 0;
-  const extrinsicStradDiff = (refSnap) => {
-    if (!refSnap) return 0;
-    if (refSnap.fwdExtrinsic > 0 && fwdExtrinsic > 0) {
-      return fwdExtrinsic - refSnap.fwdExtrinsic;
+  // Old tape rows used one decimal. At the release boundary compare with
+  // the recorded total. A cache miss may also use the last confirmed row.
+  let displayPrev = prevSnap;
+  if (migrated || !prevSnap) {
+    const tape = ss.getSheetByName(SHEET_NAMES.TAPE);
+    const last = tape.getLastRow();
+    const prior = JSON.parse(props.getProperty(PROP_KEYS.LAST_STATE) || '{}');
+    if (last >= 3 && prior.symbol === symbol && prior.expiry === expiry) {
+      const saved = tapeQuote_(tape.getRange(last,1,1,10).getValues()[0]);
+      if (saved.symbol === symbol && saved.tsMs === parseNseTimestamp_(prior.nseTimestamp) &&
+          sessionDate_(prior.nseTimestamp) === todayIst) displayPrev = saved;
     }
-    return atmStraddle - (Number(refSnap.atmStraddle) || 0);
-  };
-  const dStraddle30s = prevDistinct ? extrinsicStradDiff(prevDistinct) : 0;
-  const dStraddle5m = snap5m ? extrinsicStradDiff(snap5m) : dStraddle30s;
-  const baseEx15m = snap15m && snap15m.fwdExtrinsic > 0 ? Number(snap15m.fwdExtrinsic) : (snap15m && snap15m.atmStraddle > 0 ? Number(snap15m.atmStraddle) : 0);
-  const currEx15m = snap15m && snap15m.fwdExtrinsic > 0 ? fwdExtrinsic : atmStraddle;
-  const dStraddle15mPct = baseEx15m > 0 ? ((currEx15m - baseEx15m) / baseEx15m) * 100 : 0;
+  }
+  const change = tickChange_({tsMs:tickMs, spot, atmStrike, atmStraddle}, displayPrev);
+  const dSpotTick = change.spot;
+  const dSpot5m = snap5m ? spot - snap5m.spot : null;
+  const dSpot15m = snap15m ? spot - snap15m.spot : null;
+  const dFutTick = prevSnap && futObj.ltp > 0 && prevSnap.futLtp > 0 ? futObj.ltp - prevSnap.futLtp : null;
+  // The screen and tape compare successive actual ATM totals. Strategy windows
+  // compare the current strike against the same pair, never across a strike roll.
+  const dStraddleTick = sameStrikeChange_(atmStrike, atmStraddle, prevSnap);
+  const dStraddle5m = sameStrikeChange_(atmStrike, atmStraddle, snap5m);
+  const d15 = sameStrikeChange_(atmStrike, atmStraddle, snap15m);
+  const dStraddle15mPct = d15 == null ? null : d15 / (atmStraddle - d15) * 100;
   const currNetChgOi = totalPeChgOi - totalCeChgOi;
-  const dNetChgOi30s = prevDistinct ? currNetChgOi - prevDistinct.netChgOi : 0;
-  const dNetChgOi5m = snap5m ? currNetChgOi - snap5m.netChgOi : dNetChgOi30s;
-  const dNetChgOi15m = snap15m ? currNetChgOi - snap15m.netChgOi : dNetChgOi5m;
+  const dNetChgOiTick = prevSnap ? currNetChgOi - prevSnap.netChgOi : null;
+  const dNetChgOi5m = snap5m ? currNetChgOi - snap5m.netChgOi : null;
+  const dNetChgOi15m = snap15m ? currNetChgOi - snap15m.netChgOi : null;
   const dPcr5m = snap5m && snap5m.pcrOi ? pcrOi - snap5m.pcrOi : 0;
-  const dPcr15m = snap15m && snap15m.pcrOi ? pcrOi - snap15m.pcrOi : dPcr5m;
-  const dFutOi30s = prevSnap && futObj.oi > 0 && prevSnap.futOi > 0 ? futObj.oi - prevSnap.futOi : 0;
+  const dPcr15m = snap15m && snap15m.pcrOi ? pcrOi - snap15m.pcrOi : 0;
+  const dFutOiTick = prevSnap && futObj.oi > 0 && prevSnap.futOi > 0 ? futObj.oi - prevSnap.futOi : 0;
   let rangeMinSpot = Infinity;
   let rangeMaxSpot = -Infinity;
-  const rangeCutoff = nowMs - 1200000;
+  const rangeCutoff = tickMs - 1200000;
   history.forEach((h) => {
     if ((h.tsMs || 0) >= rangeCutoff && h.spot > 0) {
       rangeMinSpot = Math.min(rangeMinSpot, h.spot);
       rangeMaxSpot = Math.max(rangeMaxSpot, h.spot);
     }
   });
-  const chop = computeSpotChopMetrics_(history, spot, chartMetrics);
+  const chop = computeSpotChopMetrics_(history, spot, chartMetrics, tickMs);
 
-  // Live 30s / 5m Institutional Order & Strike Adjustment Decoder
+  // Live tick / 5m Institutional Order & Strike Adjustment Decoder
   const has5mStrikeHist = Boolean(snap5m && snap5m.strikes && Object.keys(snap5m.strikes).length);
   const liveDecoder = computeAdjustmentDecoder_(enriched, atmIdx, spot, has5mStrikeHist, nearSlice);
 
   // 6-Pillar Option Buyer Conviction Scoring
   const conviction = computeConvictionEngine_({
+    tickSeconds: change.seconds,
     sessionFlows: sessionFlows_(smartMoney, nseTimestamp),
     spot: spot,
     futObj: futObj,
@@ -2624,16 +2636,16 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     wallShiftBias: wallShiftBias,
     wallAlert: wallAlert.trim(),
     maxPain: maxPain,
-    dSpot30s: dSpot30s,
+    dSpotTick: dSpotTick,
     dSpot5m: dSpot5m,
     dSpot15m: dSpot15m,
-    dFut30s: dFut30s,
-    dStraddle30s: dStraddle30s,
+    dFutTick: dFutTick,
+    dStraddleTick: dStraddleTick,
     dStraddle5m: dStraddle5m,
-    dNetChgOi30s: dNetChgOi30s,
+    dNetChgOiTick: dNetChgOiTick,
     dNetChgOi5m: dNetChgOi5m,
     dNetChgOi15m: dNetChgOi15m,
-    dFutOi30s: dFutOi30s,
+    dFutOiTick: dFutOiTick,
     atmCeIv: fallbackCeIv,
     atmPeIv: fallbackPeIv,
     chop: chop,
@@ -2661,11 +2673,14 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   // Update Cycle Counter & IST Timestamp
   const cycle = (Number(props.getProperty(PROP_KEYS.CYCLE)) || 0) + 1;
   props.setProperty(PROP_KEYS.CYCLE, String(cycle));
-  const istNowStr = formatIstTime_(new Date());
+  const syncMs = Date.now();
+  const istNowStr = formatIstTime_(new Date(syncMs));
+  const ageSeconds = Math.floor((syncMs - tickMs) / 1000);
 
   // Paper Trading Engine (2-Stage Ratchet + Chop Hysteresis + Anti-Chase Cooldown + Fast Stall Exit + v25 Day-Open/Late-Day Guards)
   const paperSummary = runPaperTradeEngine_(ss, cfg, props, {
-    nowMs: nowMs,
+    nowMs: syncMs,
+    tickMs, tickSeconds: change.seconds,
     istNowStr: istNowStr,
     isFreshNseTick: isFreshNseTick,
     symbol: symbol,
@@ -2682,7 +2697,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     pcrChgOi: pcrChgOi,
     totalCeChgOi: totalCeChgOi,
     totalPeChgOi: totalPeChgOi,
-    dNetChgOi5m: snap5m ? dNetChgOi5m : null,
+    dNetChgOi5m: dNetChgOi5m,
     dNetChgOi15m: dNetChgOi15m,
     liveDecoder: liveDecoder,
     adaptiveParams: adaptiveParams,
@@ -2714,12 +2729,10 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     saveHistoryCache_(symbol, history, {
       day: todayIst,
       expiry: expiry,
-      tsMs: Date.now(),
+      tsMs: tickMs,
       nseTimestamp: nseTimestamp,
       spot: spot,
       atmStrike: atmStrike,
-      fwdAtmStrike: fwdAtmStrike,
-      fwdExtrinsic: fwdExtrinsic,
       avgAtmIv: avgAtmIv,
       futLtp: futObj.ltp,
       futOi: futObj.oi,
@@ -2737,6 +2750,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     cfg: cfg,
     cycle: cycle,
     latencyMs: latencyMs,
+    change, ageSeconds,
     source: sourceLabel,
     istNowStr: istNowStr,
     nseTimestamp: nseTimestamp,
@@ -2768,10 +2782,8 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     putWall: putWall,
     callChgWall: callChgWall,
     putChgWall: putChgWall,
-    dSpot30s: dSpot30s,
     dSpot5m: dSpot5m,
-    dStraddle30s: dStraddle30s,
-    dNetChgOi30s: dNetChgOi30s,
+    dNetChgOiTick: dNetChgOiTick,
     chop: chop,
     greekSummary: greekSummary,
     chartMetrics: chartMetrics,
@@ -2963,9 +2975,9 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
       vega: 0,
       gammaThetaRatio: 0,
       gexCr: 0,
-      d30Ltp: 0,
-      d30Oi: 0,
-      d30Vol: 0,
+      tickLtpDelta: null,
+      tickOiDelta: 0,
+      tickVolDelta: 0,
       d5mLtp: 0,
       d5mOi: 0,
       d5mVol: 0,
@@ -3016,31 +3028,31 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
   const gexSign = side === 'CE' ? 1 : -1;
   const gexCr = (gexSign * oi * lotSize * greeks.gamma * S_eff * S_eff * 0.01) / 1e7;
 
-  const d30Ltp = prevLeg ? ltp - prevLeg.ltp : 0;
-  const d30Oi = prevLeg ? oi - prevLeg.oi : 0;
-  const d30Vol = prevLeg ? Math.max(0, vol - prevLeg.vol) : 0;
+  const tickLtpDelta = prevLeg ? priceDiff_(ltp, prevLeg.ltp) : null;
+  const tickOiDelta = prevLeg ? oi - prevLeg.oi : 0;
+  const tickVolDelta = prevLeg ? Math.max(0, vol - prevLeg.vol) : 0;
   const d5mLtp = prev5Leg ? ltp - prev5Leg.ltp : 0;
   const d5mOi = prev5Leg ? oi - prev5Leg.oi : 0;
   const d5mVol = prev5Leg ? Math.max(0, vol - prev5Leg.vol) : 0;
 
-  // Contract Buildup Regime (Session baseline + Intraday 30s/5m Squeeze + NSE OI Spurts)
+  // Contract Buildup Regime (Session baseline + Intraday tick/5m Squeeze + NSE OI Spurts)
   let regime = 'NEUTRAL';
   if (chg > 0 && chgOi > 0) regime = 'LONG BUILD';
   else if (chg > 0 && chgOi < 0) regime = 'SHORT COVER';
   else if (chg < 0 && chgOi > 0) regime = 'SHORT BUILD';
   else if (chg < 0 && chgOi < 0) regime = 'LONG UNWIND';
 
-  if (prevLeg && d30Ltp > Math.max(1.2, ltp * 0.025) && d30Oi < -Math.max(300, oi * 0.004)) {
-    regime = '⚡30s SQUEEZE';
-  } else if (prev5Leg && d5mLtp > Math.max(2.0, ltp * 0.07) && d30Ltp >= 0 && d5mOi < -Math.max(400, oi * 0.004)) {
+  if (prevLeg && tickLtpDelta > Math.max(1.2, ltp * 0.025) && tickOiDelta < -Math.max(300, oi * 0.004)) {
+    regime = '⚡TICK SQUEEZE';
+  } else if (prev5Leg && tickLtpDelta != null && d5mLtp > Math.max(2.0, ltp * 0.07) && tickLtpDelta >= 0 && d5mOi < -Math.max(400, oi * 0.004)) {
     regime = '⚡5m SQUEEZE';
-  } else if (prev5Leg && d5mLtp > Math.max(2.5, ltp * 0.08) && d30Ltp >= -0.25 && regime === 'SHORT BUILD') {
+  } else if (prev5Leg && tickLtpDelta != null && d5mLtp > Math.max(2.5, ltp * 0.08) && tickLtpDelta >= -0.25 && regime === 'SHORT BUILD') {
     regime = '🔥REVERSAL BUY';
   }
 
   // Calibrated Strike Buyer Score (0-100, prevents false 100 saturation)
   let score = 38;
-  if (regime === '⚡30s SQUEEZE') score += 20;
+  if (regime === '⚡TICK SQUEEZE') score += 20;
   else if (regime === '⚡5m SQUEEZE') score += 18;
   else if (regime === 'SHORT COVER') score += 16;
   else if (regime === 'LONG BUILD' || regime === '🔥REVERSAL BUY') score += 12;
@@ -3055,7 +3067,7 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
   score += clamp_((greeks.gammaThetaRatio - 1.5) * 2.4, -6, 12);
   score += clamp_((obImbalance - 1.0) * 10, -8, 10);
   score += clamp_(Math.min(volOiRatio, 30) * 0.35, 0, 10);
-  if (d30Ltp > 0) score += clamp_(d30Ltp * 0.8, 0, 6);
+  if (tickLtpDelta > 0) score += clamp_(tickLtpDelta * 0.8, 0, 6);
   if (spreadPct == null || spreadPct > 2.0) score -= 14;
   else if (spreadPct <= 0.6) score += 5;
   if (ltp < 8) score -= 14;
@@ -3090,9 +3102,9 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
     vega: greeks.vega,
     gammaThetaRatio: greeks.gammaThetaRatio,
     gexCr: gexCr,
-    d30Ltp: d30Ltp,
-    d30Oi: d30Oi,
-    d30Vol: d30Vol,
+    tickLtpDelta: tickLtpDelta,
+    tickOiDelta: tickOiDelta,
+    tickVolDelta: tickVolDelta,
     d5mLtp: d5mLtp,
     d5mOi: d5mOi,
     d5mVol: d5mVol,
@@ -3102,7 +3114,7 @@ function analyzeLeg_(leg, side, strike, spot, S_eff, T, rRate, lotSize, prevLeg,
 }
 
 /* ========================================================================== */
-/* 7. LIVE 30s ADJUSTMENT DECODER, 6-PILLAR CONVICTION & STRIKE SELECTOR      */
+/* 7. LIVE TICK ADJUSTMENT DECODER, 6-PILLAR CONVICTION & STRIKE SELECTOR      */
 /* ========================================================================== */
 
 function computeAdjustmentDecoder_(enriched, atmIdx, spot, has5mHist, nearSlice) {
@@ -3118,9 +3130,9 @@ function computeAdjustmentDecoder_(enriched, atmIdx, spot, has5mHist, nearSlice)
     rows.forEach((r) => {
       const leg = r[sideKey];
       if (!leg) return;
-      const dOi = use5m ? Number(leg.d5mOi) || 0 : Number(leg.d30Oi) || 0;
-      const dVol = use5m ? Number(leg.d5mVol) || 0 : Number(leg.d30Vol) || 0;
-      const dLtp = use5m ? Number(leg.d5mLtp) || 0 : Number(leg.d30Ltp) || 0;
+      const dOi = use5m ? Number(leg.d5mOi) || 0 : Number(leg.tickOiDelta) || 0;
+      const dVol = use5m ? Number(leg.d5mVol) || 0 : Number(leg.tickVolDelta) || 0;
+      const dLtp = use5m ? Number(leg.d5mLtp) || 0 : Number(leg.tickLtpDelta) || 0;
       absDoi += Math.abs(dOi);
       dVolSum += dVol;
       if (dOi < 0) {
@@ -3178,8 +3190,8 @@ function computeAdjustmentDecoder_(enriched, atmIdx, spot, has5mHist, nearSlice)
     ceS += r.ce.totSellQty || 0;
     peB += r.pe.totBuyQty || 0;
     peS += r.pe.totSellQty || 0;
-    if (r.ce.d30Ltp > 0) ceUp++;
-    if (r.pe.d30Ltp > 0) peUp++;
+    if (r.ce.tickLtpDelta > 0) ceUp++;
+    if (r.pe.tickLtpDelta > 0) peUp++;
   });
   const ceOb = ceS > 0 ? ceB / ceS : 1;
   const peOb = peS > 0 ? peB / peS : 1;
@@ -3200,7 +3212,7 @@ function computeAdjustmentDecoder_(enriched, atmIdx, spot, has5mHist, nearSlice)
   const summary = 'CE:' + ce.tag + ' | PE:' + pe.tag + ' | Eff:' + oiEfficiencyPct + '%(' + flowQuality + ') | ' + sweep;
 
   return {
-    window: use5m ? '5m' : '30s',
+    window: use5m ? '5m' : 'tick',
     ceAction: ce.action,
     peAction: pe.action,
     ceTag: ce.tag,
@@ -3229,8 +3241,8 @@ function computeConvictionEngine_(m) {
   let peOiSum = 0;
 
   m.nearSlice.forEach((row) => {
-    if (row.ce.regime === 'SHORT COVER' || row.ce.regime === '⚡30s SQUEEZE' || row.ce.regime === '⚡5m SQUEEZE') ceShortCover += Math.abs(row.ce.chgOi) + row.ce.d30Vol * 0.01;
-    if (row.pe.regime === 'SHORT COVER' || row.pe.regime === '⚡30s SQUEEZE' || row.pe.regime === '⚡5m SQUEEZE') peShortCover += Math.abs(row.pe.chgOi) + row.pe.d30Vol * 0.01;
+    if (row.ce.regime === 'SHORT COVER' || row.ce.regime === '⚡TICK SQUEEZE' || row.ce.regime === '⚡5m SQUEEZE') ceShortCover += Math.abs(row.ce.chgOi) + row.ce.tickVolDelta * 0.01;
+    if (row.pe.regime === 'SHORT COVER' || row.pe.regime === '⚡TICK SQUEEZE' || row.pe.regime === '⚡5m SQUEEZE') peShortCover += Math.abs(row.pe.chgOi) + row.pe.tickVolDelta * 0.01;
     ceBuyQty += row.ce.totBuyQty;
     ceSellQty += row.ce.totSellQty;
     peBuyQty += row.pe.totBuyQty;
@@ -3248,8 +3260,8 @@ function computeConvictionEngine_(m) {
   const sessionNorm = clamp_(writerDiff / Math.max(20000, Math.abs(m.totalPeChgOi) + Math.abs(m.totalCeChgOi)) * 30, -24, 24);
   const freshFlow = (m.dNetChgOi5m || 0) * 0.65 + (m.dNetChgOi15m || 0) * 0.35;
   const freshNorm = clamp_(freshFlow / 80000 * 20, -22, 22);
-  const netDeltaBonusCe = m.dNetChgOi30s > 0 ? 5 : m.dNetChgOi30s < 0 ? -4 : 0;
-  const netDeltaBonusPe = m.dNetChgOi30s < 0 ? 5 : m.dNetChgOi30s > 0 ? -4 : 0;
+  const netDeltaBonusCe = m.dNetChgOiTick > 0 ? 5 : m.dNetChgOiTick < 0 ? -4 : 0;
+  const netDeltaBonusPe = m.dNetChgOiTick < 0 ? 5 : m.dNetChgOiTick > 0 ? -4 : 0;
   const spurtDiff = m.oiSpurts ? (Number(m.oiSpurts.ceFlowCount) || 0) - (Number(m.oiSpurts.peFlowCount) || 0) : 0;
   const spurtBoost = clamp_(spurtDiff * 1.5, -5, 5);
   const undOiPct = m.oiSpurts && m.oiSpurts.underlying ? Number(m.oiSpurts.underlying.avgInOI) || 0 : 0;
@@ -3263,11 +3275,14 @@ function computeConvictionEngine_(m) {
   const futBasis = m.futObj.ltp > 0 ? m.futObj.basis : 0;
   const futChgPct = m.futObj.ltp > 0 ? Number(m.futObj.pChange) || 0 : 0;
   const futPosBoost = m.futObj.ltp > 0 ? ((m.futObj.dayRangePos - 50) / 50) * 8 + (m.futObj.vsOpen > 0 ? 3 : -3) : 0;
+  // Dampen moves accumulated over a slow tick. Never enlarge a short
+  // observation or manufacture an intermediate market price.
+  const tickWeight = m.tickSeconds > 0 ? Math.min(1, 30 / m.tickSeconds) : 0;
   const velSignal = clamp_(
-    (m.dSpot30s / spotScale) * 0.7 +
+    (m.dSpotTick / spotScale) * 0.7 * tickWeight +
       ((m.dSpot5m || 0) / spotScale) * 0.65 +
       ((m.dSpot15m || 0) / spotScale) * 0.25 +
-      ((m.dFut30s || 0) / spotScale) * 0.5 +
+      ((m.dFutTick || 0) / spotScale) * 0.5 * tickWeight +
       futChgPct * 7 +
       futPosBoost,
     -40,
@@ -3278,8 +3293,8 @@ function computeConvictionEngine_(m) {
   const dayBreakUp = m.chartMetrics && m.chartMetrics.sessionHigh > 0 && m.spot > m.chartMetrics.sessionHigh;
   const dayBreakDn = m.chartMetrics && m.chartMetrics.sessionLow > 0 && m.spot < m.chartMetrics.sessionLow;
   const orbStatus = !m.chartMetrics || !m.chartMetrics.orbReady ? '' : orbBreakUp ? ' | >ORB' : orbBreakDn ? ' | <ORB' : ' | In ORB';
-  const p2Ce = clamp_(Math.round(50 + velSignal + (m.dFutOi30s > 0 && (m.dSpot30s > 0 || m.dFut30s > 0) ? 6 : 0) + (orbBreakUp ? 5 : orbBreakDn ? -3 : 0) + (dayBreakUp ? 3 : 0)), 0, 100);
-  const p2Pe = clamp_(Math.round(50 - velSignal + (m.dFutOi30s > 0 && (m.dSpot30s < 0 || m.dFut30s < 0) ? 6 : 0) + (orbBreakDn ? 5 : orbBreakUp ? -3 : 0) + (dayBreakDn ? 3 : 0)), 0, 100);
+  const p2Ce = clamp_(Math.round(50 + velSignal + (m.dFutOiTick > 0 && (m.dSpotTick > 0 || m.dFutTick > 0) ? 6 : 0) + (orbBreakUp ? 5 : orbBreakDn ? -3 : 0) + (dayBreakUp ? 3 : 0)), 0, 100);
+  const p2Pe = clamp_(Math.round(50 - velSignal + (m.dFutOiTick > 0 && (m.dSpotTick < 0 || m.dFutTick < 0) ? 6 : 0) + (orbBreakDn ? 5 : orbBreakUp ? -3 : 0) + (dayBreakDn ? 3 : 0)), 0, 100);
 
   // Pillar 3 (15%): Orderbook Imbalance & Volume Intensity
   const ceImb = ceSellQty > 0 ? ceBuyQty / ceSellQty : 1;
@@ -3302,7 +3317,7 @@ function computeConvictionEngine_(m) {
   const ivSkew = m.atmPeIv - m.atmCeIv;
   const stradBoost = m.dStraddle5m > 0.5 * spotScale ? 9 : m.dStraddle5m < -2.0 * spotScale ? -9 : 0;
   const ivVsVwap = m.greekSummary && m.greekSummary.ivVsVwap != null ? Number(m.greekSummary.ivVsVwap) : 0;
-  const ivVwapBoost = ivVsVwap >= 0.25 && (m.dStraddle5m || 0) >= 0 ? 4 : ivVsVwap <= -0.35 && (m.dStraddle5m || 0) <= 0 ? -4 : 0;
+  const ivVwapBoost = m.dStraddle5m == null ? 0 : ivVsVwap >= 0.25 && (m.dStraddle5m || 0) >= 0 ? 4 : ivVsVwap <= -0.35 && (m.dStraddle5m || 0) <= 0 ? -4 : 0;
   const vix5m = m.vixMetrics && m.vixMetrics.dSpot5m != null ? Number(m.vixMetrics.dSpot5m) : 0;
   const vix5mBoost = vix5m >= 0.15 ? 3 : vix5m <= -0.15 ? -3 : 0;
   const pcrSlope = (m.dPcr5m || 0) * 0.65 + (m.dPcr15m || 0) * 0.35;
@@ -3340,7 +3355,7 @@ function computeConvictionEngine_(m) {
   const effNote = m.liveDecoder && m.liveDecoder.oiEfficiencyPct > 0 ? ' | OI-Eff: ' + m.liveDecoder.oiEfficiencyPct + '% (' + m.liveDecoder.flowQuality + ')' : '';
   const pillars = [
     { name: '1. Short-Covering & Squeeze Fuel', weight: '25%', ce: p1Ce, pe: p1Pe, note: 'PE ChgOI: ' + fmtLakh_(m.totalPeChgOi) + ' vs CE: ' + fmtLakh_(m.totalCeChgOi) + spurtNote + adjNote },
-    { name: '2. 30s Velocity & Spot/Fut Momentum', weight: '20%', ce: p2Ce, pe: p2Pe, note: '5m Δ: ' + fmtSigned_(m.dSpot5m || 0, 1) + ' | Fut Range: ' + Math.round(m.futObj.dayRangePos || 50) + '%' + orbStatus },
+    { name: '2. Spot & futures momentum', weight: '20%', ce: p2Ce, pe: p2Pe, note: (m.tickSeconds ? 'Tick gap ' + m.tickSeconds + 's | ' : '') + '5m Δ: ' + (m.dSpot5m == null ? '—' : fmtSigned_(m.dSpot5m, 1)) + ' | Fut Range: ' + Math.round(m.futObj.dayRangePos || 50) + '%' + orbStatus },
     { name: '3. Orderbook Imbalance & Vol Burst', weight: '15%', ce: p3Ce, pe: p3Pe, note: 'CE Bid/Ask: ' + ceImb.toFixed(2) + 'x | PE Bid/Ask: ' + peImb.toFixed(2) + 'x' + effNote },
     { name: '4. Dealer GEX & OI Wall Clearance', weight: '15%', ce: p4Ce, pe: p4Pe, note: 'GEX: ' + m.totalNetGex.toFixed(1) + 'Cr | Call ' + m.callWall.strike + ' | Put ' + m.putWall.strike + vannaNote + (m.wallAlert ? ' | ' + m.wallAlert : '') },
     { name: '5. IV Skew & Gamma/Theta Efficiency', weight: '15%', ce: p5Ce, pe: p5Pe, note: 'Best Γ/|Θ| CE: ' + ceMaxGt.toFixed(1) + ' vs PE: ' + peMaxGt.toFixed(1) + ivVwapNote + vix5mNote + rvNote },
@@ -3358,10 +3373,10 @@ function computeConvictionEngine_(m) {
 
   // Prevent static session-cumulative OI/Breadth floors from firing STRONG BUY when short-term momentum is dead flat/opposed
   const spot5mMove = (m.dSpot5m || 0) / spotScale;
-  if (spot5mMove < 1.5 && m.dSpot30s <= 0) {
+  if (spot5mMove < 1.5 && m.dSpotTick <= 0) {
     ceTotal = Math.min(ceTotal, 73);
   }
-  if (spot5mMove > -1.5 && m.dSpot30s >= 0) {
+  if (spot5mMove > -1.5 && m.dSpotTick >= 0) {
     peTotal = Math.min(peTotal, 73);
   }
 
@@ -3370,7 +3385,7 @@ function computeConvictionEngine_(m) {
   const topScore = Math.max(ceTotal, peTotal);
 
   let verdict = '⏳ WAIT / BUILDUP WATCHING';
-  let verdictReason = 'No decisive directional imbalance yet. Monitor 30s squeeze & wall breaks.' + (m.chop ? ' (15m ER=' + m.chop.er15m.toFixed(2) + ')' : '');
+  let verdictReason = 'No decisive directional imbalance yet. Monitor tick squeeze & wall breaks.' + (m.chop ? ' (15m ER=' + m.chop.er15m.toFixed(2) + ')' : '');
   let verdictBg = '#1e293b';
   let verdictFg = '#fde047';
   let verdictTone = 'neutral';
@@ -3414,7 +3429,7 @@ function computeConvictionEngine_(m) {
     verdictFg = '#f8fafc';
     verdictTone = topSide === 'CE' ? 'ce' : 'pe';
     verdictReason = 'Tactical ' + topSide + ' momentum (' + topScore + '/100). Trail strictly; avoid holding through flat theta.';
-  } else if (m.totalNetGex > 12000 && m.dStraddle30s <= 0 && ceTotal < 60 && peTotal < 60) {
+  } else if (m.totalNetGex > 12000 && m.dStraddleTick != null && m.dStraddleTick <= 0 && ceTotal < 60 && peTotal < 60) {
     verdict = '⚠️ THETA TRAP / RANGE PIN';
     verdictBg = '#78350f';
     verdictFg = '#fef3c7';
@@ -3448,7 +3463,7 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
 
       let pickScore = leg.buyerScore + 8;
       if (leg.regime === 'SHORT BUILD') pickScore -= 14;
-      else if (leg.regime === '⚡30s SQUEEZE' || leg.regime === '⚡5m SQUEEZE') pickScore += 6;
+      else if (leg.regime === '⚡TICK SQUEEZE' || leg.regime === '⚡5m SQUEEZE') pickScore += 6;
       else if (leg.regime === '🔥REVERSAL BUY') pickScore += 4;
       if (leg.ivVsVwap >= 0.25) pickScore += 3;
       else if (leg.ivVsVwap <= -0.50) pickScore -= 6;
@@ -3469,7 +3484,7 @@ function selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWa
         gamma: leg.gamma,
         thetaHr: leg.thetaHr,
         gammaThetaRatio: leg.gammaThetaRatio,
-        d30Ltp: leg.d30Ltp,
+        tickLtpDelta: leg.tickLtpDelta,
         volOiRatio: leg.volOiRatio,
         lotCost: leg.ask * lotSize,
         score: clamp_(Math.round(pickScore), 0, 100),
@@ -3725,6 +3740,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   );
   const choppyRegime = (rawChoppy && !wallBreak) || recentChopHysteresis || microChop5m;
   const ivCrushing =
+    state.dStraddle5m != null &&
     state.greekSummary &&
     state.greekSummary.ivVsVwap != null &&
     Number(state.greekSummary.ivVsVwap) <= -0.35 &&
@@ -3814,6 +3830,8 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
 
   let persistCount = 0;
   const reason = inBan ? 'Exchange ban' :
+    state.nowMs - state.tickMs > 180000 ? 'Exchange quote stale at entry check' :
+    !state.tickSeconds || state.tickSeconds > 180 ? 'Waiting for consecutive fresh observations' :
     !['ce','pe'].includes(state.conviction.verdictTone) ? 'No directional setup' :
     counterTrendBlocked ? 'Countertrend filter' : lateDayBlocked ? 'Late breakout or OI confirmation missing' :
     cooldownBlocked ? 'Re-entry cooldown' : chasePinBlocked ? 'Exhaustion or gamma pin' :
@@ -3826,10 +3844,11 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
       prevSig = rawSig ? JSON.parse(rawSig) : null;
     } catch (e) {}
     const withinWindow = prevSig && prevSig.symbol === state.symbol && prevSig.expiry === state.expiry &&
-      prevSig.side === sideCand && nowMs - (prevSig.tsMs || 0) <= 180000;
+      prevSig.side === sideCand && state.tickMs > prevSig.tickMs && state.tickMs - prevSig.tickMs <= 180000 &&
+      nowMs - (prevSig.tsMs || 0) <= 180000;
     persistCount = withinWindow ? (Number(prevSig.count) || 1) + 1 : 1;
     props.setProperty(PROP_KEYS.SIGNAL_STREAK, JSON.stringify({
-      symbol: state.symbol, expiry: state.expiry, side: sideCand, count: persistCount, tsMs: nowMs,
+      symbol: state.symbol, expiry: state.expiry, side: sideCand, count: persistCount, tsMs: nowMs, tickMs: state.tickMs,
     }));
   } else {
     props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
@@ -3857,7 +3876,7 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
           c.regime === 'SHORT BUILD' ||
           c.spreadPct > cfg.maxSpreadPct ||
           c.ltp < 10 ||
-          c.d30Ltp < 0 ||
+          c.tickLtpDelta == null || c.tickLtpDelta < 0 ||
           (!wallBreak && (c.ivVsVwap || 0) <= -0.50 && (state.dStraddle5m || 0) <= 0)
         ) {
           return false;
@@ -3980,13 +3999,16 @@ function renderTerminalSheet_(ctx) {
   if (!sh) return;
 
   const statusText = ctx.mktInfo.marketStatus || 'UNKNOWN';
+  const gapText = ctx.change.seconds ? 'Tick gap ' + ctx.change.seconds + 's' : 'Awaiting comparable tick';
+  const showChange = (price, change) => price > 0
+    ? price.toFixed(2) + (change == null ? '' : ' (' + fmtSigned_(change, 2) + ')') : 'N/A';
   sh.getRange('A2:N2').setValues([[
     'STATUS', statusText,
     'SYMBOL', ctx.symbol,
     'EXPIRY / DTE', ctx.expiry + ' (' + ctx.tte.label + ')',
     'NSE TICK', ctx.nseTimestamp,
     'LAST SYNC (IST)', ctx.istNowStr,
-    'CYCLE / LATENCY', '#' + ctx.cycle + ' (' + ctx.latencyMs + 'ms)',
+    'CYCLE / AGE AT SYNC', '#' + ctx.cycle + ' · ' + ctx.ageSeconds + 's',
     'FEED MODE', ctx.source,
   ]]);
 
@@ -3995,7 +4017,7 @@ function renderTerminalSheet_(ctx) {
     .setBackground(ctx.conviction.verdictBg)
     .setFontColor(ctx.conviction.verdictFg);
   sh.getRange('F3:N3').setValue(ctx.conviction.verdictReason);
-  setStatusLine_(sh, 'PAPER   /   ' + ctx.paperSummary.detail + '    •    ' + ctx.blockStatus.label +
+  setStatusLine_(sh, gapText + '    •    PAPER   /   ' + ctx.paperSummary.detail + '    •    ' + ctx.blockStatus.label +
     (ctx.blockStatus.eligible ? ' counted' : ' excluded'), /^(OPEN|ENTERED)/.test(ctx.paperSummary.status));
 
   const gexRegime = ctx.totalNetGex < 0 ? 'SHORT GAMMA (TREND)' : 'LONG GAMMA (PIN)';
@@ -4006,9 +4028,9 @@ function renderTerminalSheet_(ctx) {
 
   const ffmcTag = ctx.indicesInfo.breadth.ffmcUpPct != null ? ' (' + Math.round(ctx.indicesInfo.breadth.ffmcUpPct) + '%wt)' : '';
   const leftBlock = [
-    ['Spot LTP (Chg%)', ctx.spot.toFixed(1) + ' (' + fmtSigned_(ctx.dSpot30s, 1) + ' 30s)', 'Futures LTP', ctx.futObj.ltp ? ctx.futObj.ltp.toFixed(1) + ' (' + fmtSigned_(ctx.futObj.pChange, 2) + '%)' : 'N/A', 'Basis (Fut-Spot)', ctx.futObj.ltp ? fmtSigned_(ctx.futObj.basis, 1) : 'N/A', ''],
+    ['Spot / tick Δ', showChange(ctx.spot, ctx.change.spot), 'Futures LTP', ctx.futObj.ltp ? ctx.futObj.ltp.toFixed(2) + ' (' + fmtSigned_(ctx.futObj.pChange, 2) + '%)' : 'N/A', 'Basis (Fut-Spot)', ctx.futObj.ltp ? fmtSigned_(ctx.futObj.basis, 2) : 'N/A', ''],
     ['India VIX (Chg%)', ctx.indicesInfo.vix.last ? ctx.indicesInfo.vix.last.toFixed(2) + ' (' + fmtSigned_(ctx.indicesInfo.vix.percentChange, 2) + '%)' : 'N/A', 'Futures OI', ctx.futObj.oi ? fmtLakh_(ctx.futObj.oi) : 'N/A', 'Fut Volume', ctx.futObj.volume ? fmtLakh_(ctx.futObj.volume) : 'N/A', ''],
-    ['ATM Strike', ctx.atmStrike, 'ATM Straddle', ctx.atmStraddle.toFixed(1) + ' (' + fmtSigned_(ctx.dStraddle30s, 1) + ')', 'Implied Move', '±' + ctx.impliedMovePts.toFixed(0) + ' (' + ctx.impliedMovePct.toFixed(2) + '%)', ''],
+    ['ATM Strike', ctx.atmStrike, ctx.change.rolled ? 'ATM Straddle (roll)' : 'ATM Straddle', showChange(ctx.atmStraddle, ctx.change.atm), 'Implied Move', ctx.atmStraddle ? '±' + ctx.impliedMovePts.toFixed(0) + ' (' + ctx.impliedMovePct.toFixed(2) + '%)' : 'N/A', ''],
     ['Synthetic Spot', ctx.syntheticSpot.toFixed(1), 'PCR (Total OI)', ctx.pcrOi.toFixed(2), 'PCR (ChgOI)', ctx.pcrChgOi.toFixed(2), ''],
     ['Market Breadth', 'A:' + ctx.indicesInfo.breadth.advances + ' D:' + ctx.indicesInfo.breadth.declines + ffmcTag, 'GIFT Nifty', ctx.mktInfo.giftNifty || '--', 'Lot / TTE Mins', ctx.lotSize + ' / ' + Math.round(ctx.tte.minutes) + 'm', ''],
   ];
@@ -4043,14 +4065,14 @@ function renderTerminalSheet_(ctx) {
           '#' + (i + 1),
           p.strike,
           Number(p.ltp.toFixed(2)),
-          p.bid.toFixed(1) + ' / ' + p.ask.toFixed(1),
+          p.bid.toFixed(2) + ' / ' + p.ask.toFixed(2),
           Number(p.spreadPct.toFixed(2)),
           Number(p.iv.toFixed(1)),
           Number(p.delta.toFixed(2)),
           Number(p.gamma.toFixed(5)),
           Number(p.thetaHr.toFixed(2)),
           Number(p.gammaThetaRatio.toFixed(1)),
-          Number(p.d30Ltp.toFixed(2)),
+          p.tickLtpDelta ?? '',
           Math.round(p.lotCost),
           p.score + '/100 | ' + p.regime,
         ]);
@@ -4074,7 +4096,7 @@ function renderTerminalSheet_(ctx) {
       Math.round(ctx.paperSummary.mtmRs)
   );
 
-  // Row 30: Live 30s Adjustment Decoder (Line 1) + D-1 EOD FII/DII & Deep NSE Intel (Line 2) — stays cleanly above Row 31 charts!
+  // Row 30: Live tick adjustment Decoder (Line 1) + D-1 EOD FII/DII & Deep NSE Intel (Line 2) — stays cleanly above Row 31 charts!
   try {
     const r30 = sh.getRange('A30:N30');
     if (!sh.getRange('A30').isPartOfMerge()) {
@@ -4083,7 +4105,7 @@ function renderTerminalSheet_(ctx) {
     r30.setWrap(true).setVerticalAlignment('middle');
     const decLine = ctx.liveDecoder
       ? '🔎 LIVE DECODER (' + ctx.liveDecoder.window + '): ' + ctx.liveDecoder.summary
-      : '🔎 LIVE DECODER: Warming up 30s/5m strike deltas...';
+      : '🔎 LIVE DECODER: Warming up tick/5m strike deltas...';
     const parts = [];
     if (ctx.smartMoney && ctx.smartMoney.partDate) {
       const fiiVolTag = ctx.smartMoney.fiiFutIdxVolNet ? ' (Vol ' + fmtLakh_(ctx.smartMoney.fiiFutIdxVolNet) + ')' : '';
@@ -4157,7 +4179,7 @@ function renderChainSheet_(ctx) {
     matrix.push([
       row.ce.regime,
       row.ce.buyerScore,
-      Number(row.ce.d30Ltp.toFixed(2)),
+      row.ce.tickLtpDelta ?? '',
       row.ce.spreadPct == null ? 'N/A' : Number(row.ce.spreadPct.toFixed(2)),
       row.ce.bidQty + '/' + row.ce.askQty,
       Number(row.ce.gammaThetaRatio.toFixed(1)),
@@ -4189,7 +4211,7 @@ function renderChainSheet_(ctx) {
       Number(row.pe.gammaThetaRatio.toFixed(1)),
       row.pe.bidQty + '/' + row.pe.askQty,
       row.pe.spreadPct == null ? 'N/A' : Number(row.pe.spreadPct.toFixed(2)),
-      Number(row.pe.d30Ltp.toFixed(2)),
+      row.pe.tickLtpDelta ?? '',
       row.pe.buyerScore,
       row.pe.regime,
     ]);
@@ -4245,7 +4267,7 @@ function renderRadarSheet_(ctx) {
     Number(o.leg.gamma.toFixed(5)),
     Number(o.leg.thetaHr.toFixed(2)),
     Number(o.leg.gammaThetaRatio.toFixed(1)),
-    Number(o.leg.d30Ltp.toFixed(2)),
+    o.leg.tickLtpDelta ?? '',
     o.leg.buyerScore + '/100 | ' + o.leg.regime + ' | Vol/OI ' + o.leg.volOiRatio.toFixed(1) + 'x',
   ]);
   while (top12.length < 12) top12.push(new Array(12).fill(''));
@@ -4325,7 +4347,7 @@ function renderRadarSheet_(ctx) {
     // Chart legend is static. Numeric context is written beside its source on this tick.
   } catch (gexLadErr) { console.error('Gamma ladder: ' + gexLadErr.message); }
 
-  // 4. Smart Money (D-1 EOD), Live Inst Flow & 30s Adjustment Decoder (5-card span grid A:B | C:D | E:F | G:H | I:L)
+  // 4. Smart Money (D-1 EOD), Live Inst Flow & Tick adjustment decoder (5-card span grid A:B | C:D | E:F | G:H | I:L)
   try {
     const smRows = [
       ['Source / Feed', '', 'Primary Signal', '', 'Positions / Flow', '', 'Counter / Eff%', '', 'Live Catalysts & Interpretation', '', '', ''],
@@ -4389,9 +4411,9 @@ function renderRadarSheet_(ctx) {
       'ActOpt CE/PE: ' + (li.callsValCr || 0) + '/' + (li.putsValCr || 0) + 'Cr', '',
       liNotes.length ? liNotes.join(' | ') : 'Active F&O option turnover & institutional block flow.', '', '', '',
     ]);
-    const ld = ctx.liveDecoder || { window: '5m', regime: 'WARMING UP', ceTag: 'FLAT', peTag: 'FLAT', oiEfficiencyPct: 0, flowQuality: 'WARMING UP', sweep: 'BALANCED', summary: 'Waiting for 30s/5m strike deltas...' };
+    const ld = ctx.liveDecoder || { window: '5m', regime: 'WARMING UP', ceTag: 'FLAT', peTag: 'FLAT', oiEfficiencyPct: 0, flowQuality: 'WARMING UP', sweep: 'BALANCED', summary: 'Waiting for tick/5m strike deltas...' };
     smRows.push([
-      '🔎 30s Adj Decoder (' + ld.window + ' LIVE)', '',
+      '🔎 Tick decoder (' + ld.window + ' LIVE)', '',
       'Regime: ' + ld.regime, '',
       'CE: ' + ld.ceTag + ' | PE: ' + ld.peTag, '',
       'OI Eff: ' + ld.oiEfficiencyPct + '% (' + ld.flowQuality + ')', '',
@@ -4408,7 +4430,7 @@ function buildDefaultSectionDRows_() {
     ['Constituents (LIVE)', '', 'A/D: --', '', 'FFMC WtChg: --', '', 'Top Driver: --', '', 'Live index heavyweight moves appear at 09:15 IST.', '', '', ''],
     ['NSE OI Spurts (LIVE)', '', 'RR/SR: --', '', 'RS/SS: --', '', 'CE/PE Flow: --', '', 'Live exchange strike buildup quadrants appear at 09:15 IST.', '', '', ''],
     ['Live Inst Flow', '', 'InstBlk Net: --', '', 'BlkGross / Stk: --', '', 'ActOpt CE/PE: --', '', 'Institutional block flow & active CE/PE value load automatically.', '', '', ''],
-    ['🔎 30s Adj Decoder (LIVE)', '', 'Regime: WARMING UP', '', 'CE: FLAT | PE: FLAT', '', 'OI Eff: 0% (WARMUP)', '', 'Live 30s/5m strike roll, OI efficiency & ask-sweep decode on live ticks.', '', '', ''],
+    ['🔎 Tick decoder (LIVE)', '', 'Regime: WARMING UP', '', 'CE: FLAT | PE: FLAT', '', 'OI Eff: 0% (WARMUP)', '', 'Live tick/5m strike roll, OI efficiency & ask-sweep decode on live ticks.', '', '', ''],
   ];
 }
 
@@ -4488,6 +4510,79 @@ function ensureTapeCapacity_(sh) {
   if (rows < MAX_TAPE_ROWS + 2) sh.insertRowsAfter(rows, MAX_TAPE_ROWS + 2 - rows);
 }
 
+const TICK_HEADERS = ['Tick gap (s)', 'Age at sync (s)', 'Old forward Δ'];
+
+function tapeQuote_(r) {
+  const tsMs = r[2] instanceof Date ? r[2].getTime() : parseNseTimestamp_(r[2]);
+  return { tsMs, spot:r[4], atmStrike:r[8], atmStraddle:r[9], symbol:r[3] };
+}
+
+function tapeTiming_(rows) {
+  let previous = null;
+  return rows.map(r => {
+    const curr = tapeQuote_(r);
+    if (!curr.tsMs || !(curr.spot > 0 && curr.atmStraddle > 0) || !curr.symbol) return ['', '', ''];
+    const reference = previous && previous.symbol === curr.symbol &&
+      Math.floor((previous.tsMs+19800000)/86400000) === Math.floor((curr.tsMs+19800000)/86400000) ? previous : null;
+    const delta = tickChange_(curr, reference);
+    if (!reference || delta.seconds) previous = curr;
+    const clock = tickClock_(r[1]).replace(/^'/,'');
+    const t = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(clock);
+    const age = t ? 3600*Number(t[1]) + 60*Number(t[2]) + Number(t[3]) - (curr.tsMs/1000+19800)%86400 : '';
+    return [delta.atm ?? '', delta.seconds ?? '', age];
+  });
+}
+
+// Run under the same lock as ingestion. Save the old derived column before
+// recalculating U from recorded J prices. Never rewrite quotes or the journal.
+function ensureTickLayout_(ss, props) {
+  const sh = ss.getSheetByName(SHEET_NAMES.TAPE);
+  const marker = 'APEX_TICK_LAYOUT_' + sh.getSheetId();
+  if (props.getProperty(marker) === BUILD_ID) return false;
+  if (sh.getMaxColumns() < 26) sh.insertColumnsAfter(sh.getMaxColumns(),26-sh.getMaxColumns());
+  const n = Math.max(0,sh.getLastRow()-2);
+  const oldHeader = sh.getRange('U2').getValue();
+  const legacy = /^30s\s+Straddle/i.test(String(oldHeader).trim());
+  const header = sh.getRange('X2:Z2').getValues()[0];
+  const reserved = TICK_HEADERS.every((h,i)=>h===header[i]);
+  if (!reserved && !sh.getRange(2,24,n+1,3).isBlank()) {
+    // Respect existing user columns, including on recovery from a partial upgrade.
+    sh.insertColumnsAfter(23,3);
+  }
+  if (legacy && n && !reserved) {
+    const original = sh.getRange(3,21,n,1).getValues();
+    sh.getRange(3,26,n,1).setValues(original);
+    SpreadsheetApp.flush();
+    if (JSON.stringify(sh.getRange(3,26,n,1).getValues()) !== JSON.stringify(original)) throw Error('Could not preserve original forward changes');
+  }
+  sh.getRange('X2:Z2').setValues([TICK_HEADERS]).setBackground('#1e293b').setFontColor('#e2e8f0').setFontWeight('bold').setFontSize(9);
+  if (legacy && n) {
+    const derived = tapeTiming_(sh.getRange(3,1,n,10).getValues());
+    sh.getRange(3,24,n,2).setValues(derived.map(r=>r.slice(1)));
+    sh.getRange(3,21,n,1).setValues(derived.map(r=>[r[0]]));
+  }
+  sh.getRange('T2:V2').setValues([['Spot Δ','ATM Δ','Net ChgOI Δ']]);
+  sh.getRange('U2').setNote('Change between successive recorded ATM call + put totals in J. Check strike I for rolls. Earlier forward-based changes are retained in Z.');
+  sh.getRange('X2').setNote('Seconds between consecutive exchange timestamps. The polling interval can differ.');
+  sh.setColumnWidths(24,3,112);
+  sh.getRange('A1').setValue('APEX   /   FLOW TAPE     •     Changes since previous NSE observation     •     Exchange gap and sync age in seconds');
+  const chain = ss.getSheetByName(SHEET_NAMES.CHAIN);
+  chain.getRange('A1').setValue('APEX   /   OPTION CHAIN     •     ATM ± 20 strikes     •     Price changes since previous NSE observation');
+  chain.getRange('C2').setValue('CE tick Δ');
+  chain.getRange('AI2').setValue('PE tick Δ');
+  ss.getSheetByName(SHEET_NAMES.RADAR).getRange('K3').setValue('Tick Δ');
+  const term = ss.getSheetByName(SHEET_NAMES.TERMINAL);
+  term.getRange('L22').setValue('Tick Δ');
+  term.getRange('D8').setNote('Call LTP + put LTP at the current spot ATM. Change since the preceding recorded ATM total. A roll means the ATM strike changed.');
+  term.getRange('L2').setNote('Time from the NSE quote to the displayed sync time, in seconds. Processing time is separate.');
+  term.setRowHeight(4,36);
+  term.setRowHeight(6,40);
+  term.setRowHeight(8,40);
+  SpreadsheetApp.flush();
+  props.setProperty(marker, BUILD_ID);
+  return legacy && n > 0;
+}
+
 function appendTapeRow_(ctx) {
   const sh = ctx.ss.getSheetByName(SHEET_NAMES.TAPE);
   if (!sh) return;
@@ -4497,12 +4592,12 @@ function appendTapeRow_(ctx) {
     "'" + ctx.istNowStr,
     ctx.nseTimestamp,
     ctx.symbol,
-    Number(ctx.spot.toFixed(1)),
-    Number((ctx.futObj.ltp || 0).toFixed(1)),
-    Number((ctx.futObj.basis || 0).toFixed(1)),
+    Number(ctx.spot.toFixed(2)),
+    Number((ctx.futObj.ltp || 0).toFixed(2)),
+    Number((ctx.futObj.basis || 0).toFixed(2)),
     ctx.indicesInfo.vix.last ? Number(ctx.indicesInfo.vix.last.toFixed(2)) : '',
     ctx.atmStrike,
-    Number(ctx.atmStraddle.toFixed(1)),
+    ctx.atmStraddle,
     ctx.totalCeOi,
     ctx.totalPeOi,
     ctx.totalPeChgOi - ctx.totalCeChgOi,
@@ -4512,10 +4607,12 @@ function appendTapeRow_(ctx) {
     ctx.maxPain,
     ctx.conviction.ceTotal,
     ctx.conviction.peTotal,
-    Number(ctx.dSpot30s.toFixed(2)),
-    Number(ctx.dStraddle30s.toFixed(2)),
-    ctx.dNetChgOi30s,
+    ctx.change.spot ?? '',
+    ctx.change.atm ?? '',
+    ctx.dNetChgOiTick ?? '',
     ctx.conviction.verdict,
+    ctx.change.seconds ?? '',
+    ctx.ageSeconds,
   ];
 
   const nextRow = Math.max(3, sh.getLastRow() + 1);
@@ -4803,6 +4900,46 @@ function computeGammaFlip_(enriched, spot) {
   return closestFlip;
 }
 
+// Recovers the exchange clock even from cache records saved by earlier builds.
+function exchangeHistory_(cached, expiry, day, tickMs) {
+  const result = [];
+  let last = 0;
+  for (const row of cached) {
+    if (!row || row.expiry !== expiry || row.day !== day) continue;
+    const tsMs = parseNseTimestamp_(row.nseTimestamp);
+    if (!tsMs || tsMs <= last || tsMs >= tickMs || tsMs < tickMs - 1200000) continue;
+    result.push(Object.assign({}, row, {tsMs}));
+    last = tsMs;
+  }
+  return result;
+}
+
+function priceDiff_(current, previous) {
+  return current > 0 && previous > 0 ? (Math.round(current * 100) - Math.round(previous * 100)) / 100 : null;
+}
+
+function premiumSum_(ce, pe) {
+  return ce > 0 && pe > 0 ? (Math.round(ce * 100) + Math.round(pe * 100)) / 100 : null;
+}
+
+function tickChange_(curr, prev) {
+  const seconds = prev && curr.tsMs > prev.tsMs ? (curr.tsMs - prev.tsMs) / 1000 : null;
+  return {
+    seconds,
+    spot: seconds ? priceDiff_(curr.spot, prev.spot) : null,
+    atm: seconds ? priceDiff_(curr.atmStraddle, prev.atmStraddle) : null,
+    rolled: !!(seconds && prev.atmStrike && prev.atmStrike !== curr.atmStrike)
+  };
+}
+
+function sameStrikeChange_(strike, premium, ref) {
+  if (!ref || !premium) return null;
+  if (strike === ref.atmStrike) return priceDiff_(premium, ref.atmStraddle);
+  const pair = ref.strikes && ref.strikes[String(strike)];
+  const ce = unpackHistLeg_(pair, 'ce'), pe = unpackHistLeg_(pair, 'pe');
+  return ce && pe ? priceDiff_(premium, premiumSum_(ce.ltp, pe.ltp)) : null;
+}
+
 function loadHistoryCache_(symbol) {
   try {
     const raw = CacheService.getScriptCache().get(CACHE_KEY_HISTORY + '_' + symbol);
@@ -4831,8 +4968,6 @@ function saveHistoryCache_(symbol, history, curr) {
     nseTimestamp: curr.nseTimestamp || '',
     spot: curr.spot,
     atmStrike: curr.atmStrike || 0,
-    fwdAtmStrike: curr.fwdAtmStrike || 0,
-    fwdExtrinsic: curr.fwdExtrinsic || 0,
     avgAtmIv: curr.avgAtmIv || 0,
     futLtp: curr.futLtp || 0,
     futOi: curr.futOi,
@@ -4848,7 +4983,7 @@ function saveHistoryCache_(symbol, history, curr) {
   for (let i = 0; i < nextHist.length - 2; i++) {
     const h = nextHist[i];
     if (!h.strikes) continue;
-    if (h.tsMs < curr.tsMs - 360000 || h.tsMs - lastDetail < 25000) delete h.strikes;
+    if (h.tsMs < curr.tsMs - 390000 || h.tsMs - lastDetail < 25000) delete h.strikes;
     else lastDetail = h.tsMs;
   }
   try {
@@ -4856,9 +4991,9 @@ function saveHistoryCache_(symbol, history, curr) {
   } catch (e) {}
 }
 
-function findSnapshotAge_(history, ageMs, toleranceMs) {
+function findSnapshotAge_(history, tickMs, ageMs, toleranceMs) {
   if (!history.length) return null;
-  const target = Date.now() - ageMs;
+  const target = tickMs - ageMs;
   let best = history[0];
   let bestDiff = Infinity;
   history.forEach((h) => {
@@ -4871,10 +5006,10 @@ function findSnapshotAge_(history, ageMs, toleranceMs) {
   return toleranceMs != null && bestDiff > toleranceMs ? null : best;
 }
 
-function computeSpotChopMetrics_(history, currSpot, chartMetrics) {
+function computeSpotChopMetrics_(history, currSpot, chartMetrics, tickMs) {
   const spotScale = currSpot > 0 ? currSpot / 25000 : 1;
   const minChopPath = 28 * spotScale;
-  const cutoff = Date.now() - 960000;
+  const cutoff = tickMs - 900000;
   const pts = [];
   let lastTs = '';
   (history || []).forEach((h) => {
@@ -4935,12 +5070,19 @@ function buildUiStateSummary_(ctx) {
     expiries: ctx.expiries.slice(0, 6),
     tteLabel: ctx.tte.label,
     spot: ctx.spot,
-    dSpot30s: ctx.dSpot30s,
+    revision: BUILD_ID,
+    tickSeconds: ctx.change.seconds,
+    ageAtSync: ctx.ageSeconds,
+    dSpotTick: ctx.change.spot,
+    dAtmTick: ctx.change.atm,
+    atmRolled: ctx.change.rolled,
     futLtp: ctx.futObj.ltp,
     futBasis: ctx.futObj.basis,
     vix: ctx.indicesInfo.vix.last,
     vixChgPct: ctx.indicesInfo.vix.percentChange,
     atmStrike: ctx.atmStrike,
+    atmCallLtp: ctx.enriched[ctx.atmIdx].ce.ltp || null,
+    atmPutLtp: ctx.enriched[ctx.atmIdx].pe.ltp || null,
     atmStraddle: ctx.atmStraddle,
     pcrOi: ctx.pcrOi,
     totalNetGex: ctx.totalNetGex,
@@ -5001,7 +5143,10 @@ function getSidebarState() {
   const parsed = raw ? JSON.parse(raw) : { ok: true, cycle: 0, verdict: '⏳ WAITING' };
   if (!parsed.nseTimestamp) { parsed.ceScore = null; parsed.peScore = null; }
   if (!parsed.blockStatus || !parsed.blockStatus.eligible) parsed.blockNetCr = null;
-  if (parsed.isMarketOpen && Date.now() - parseNseTimestamp_(parsed.nseTimestamp) > 180000) {
+  const quoteMs = parseNseTimestamp_(parsed.nseTimestamp);
+  parsed.quoteMs = quoteMs;
+  parsed.quoteAgeSeconds = quoteMs ? Math.floor((Date.now() - quoteMs) / 1000) : null;
+  if (parsed.isMarketOpen && (!quoteMs || Date.now() - quoteMs > 180000)) {
     parsed.statusLabel = 'STALE';
     parsed.isMarketOpen = false;
     parsed.verdict = 'WAIT — STALE QUOTES';

@@ -27,6 +27,9 @@ if (Date.now() - tick > 180000) assert.equal(current.error, 'Stale or future NSE
 const spot = Number(records.underlyingValue);
 const atmIndex = gas.findClosestIndex_(filtered.data.map(r => r.strikePrice), spot);
 const atm = filtered.data[atmIndex];
+const premium = gas.premiumSum_(atm.CE.lastPrice, atm.PE.lastPrice);
+assert.equal(premium, Number((Number(atm.CE.lastPrice) + Number(atm.PE.lastPrice)).toFixed(2)));
+assert.ok(premium > 0);
 const forward = atm.strikePrice + Number(atm.CE.lastPrice) - Number(atm.PE.lastPrice);
 const years = gas.computeTimeToExpiry_(b.expiry, records.timestamp).years;
 const iv = gas.atmVolatilities_(atm.CE, atm.PE, forward, atm.strikePrice, years, 0);

@@ -3,11 +3,47 @@
 import json
 import re
 import subprocess
+import time
 import urllib.request
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 from apex_bridge import http_json, read_sheet_config
 from apex_curl_cffi_feeder import NseCurlClient, load_config
+
+
+def exchange_time(clock):
+    return datetime.strptime(clock + "+0530", "%H:%M:%S%z")
+
+
+def check_display(alignment, revision):
+    """Reconcile the actual terminal cells, recorded tick and Apps Script state."""
+    row = alignment["tail"][-1]
+    quote = alignment["quote"]
+    if quote.get("revision") != revision or row["cycle"] != quote.get("cycle"):
+        raise SystemExit("The recorded tick and current Apps Script state are out of sync.")
+    if row["time"] != quote["nse"].split()[-1] or row["strike"] != quote["strike"]:
+        raise SystemExit("The exchange timestamp or ATM strike differs from the tape.")
+    premium = Decimal(str(quote["call"])) + Decimal(str(quote["put"]))
+    if premium != Decimal(str(quote["atm"])) or premium != Decimal(str(row["atm"])):
+        raise SystemExit("ATM call + put differs from the recorded price.")
+    if row["gap"] != (quote["gap"] or "") or row["atmDelta"] != ("" if quote["delta"] is None else quote["delta"]):
+        raise SystemExit("Quote and tape changes disagree.")
+    synced = exchange_time(quote["sync"])
+    exchange = exchange_time(row["time"])
+    if not (0 <= (synced - exchange).total_seconds() == quote["age"] == row["age"]):
+        raise SystemExit("Sync age differs from the NSE and sync times.")
+    if alignment["sync"] != f'#{row["cycle"]} · {row["age"]}s':
+        raise SystemExit("The displayed cycle or sync age disagrees with the tape.")
+    for key in ("spot", "atm"):
+        expected = f'{row[key]:.2f}'
+        if row[key + "Delta"] != "":
+            expected += f' ({row[key + "Delta"]:+.2f})'
+        if alignment[key] != expected:
+            raise SystemExit(f"Displayed {key} value or change disagrees with the tape.")
+    print(f'{quote["nse"]} IST, ATM {row["strike"]}: {quote["call"]} + {quote["put"]} = {premium}, '
+          f'age at sync {row["age"]}s. Terminal values verified.', flush=True)
 
 
 def check_workbook(url, token, revision):
@@ -28,6 +64,25 @@ def check_workbook(url, token, revision):
         charts = [c for c in layout["charts"] if (c.get("title") or "").startswith(prefix)]
         if len(charts) != 1 or charts[0]["ranges"] != [source]:
             raise SystemExit(f"Check number of charts and source range for {prefix}.")
+    alignment = layout.get("alignment") or {}
+    tail = alignment.get("tail", [])
+    if info["raw"] and not tail:
+        raise SystemExit("Await the first accepted tick on this deployment.")
+    if info.get("mismatches"):
+        raise SystemExit("Recorded ATM changes or exchange intervals disagree with the tape.")
+    if tail:
+        check_display(alignment, revision)
+    if len(tail) == 2:
+        old, new = tail
+        if new["gap"] != "":
+            gap = (exchange_time(new["time"]) - exchange_time(old["time"])).total_seconds()
+            if new["gap"] != gap or gap <= 0:
+                raise SystemExit("Exchange interval differs from the two tape timestamps.")
+            for key in ("spot", "atm"):
+                diff = Decimal(str(new[key])) - Decimal(str(old[key]))
+                if diff != Decimal(str(new[key + "Delta"])):
+                    raise SystemExit(f"Tape change for {key} differs from its consecutive prices.")
+            print(f"Verified exchange gap {gap:g}s and observed spot and ATM changes.", flush=True)
     print(f"{revision}: dashboard, three chart sources, distinct ticks and paper counts verified.", flush=True)
 
 
@@ -37,7 +92,8 @@ def main():
     if not token or not url.startswith("https://script.google.com/macros/s/"):
         raise SystemExit("Configure the Apps Script URL and bridge token first.")
     # Older deployments interpret every authenticated POST as a market update.
-    with urllib.request.urlopen(url, timeout=15) as response:
+    # A cached response can advertise the preceding version after an in-place deployment.
+    with urllib.request.urlopen(f"{url}?check={time.time_ns()}", timeout=20) as response:
         health = json.load(response)
         if health.get("bridgeVersion") != 2:
             raise SystemExit("Deploy the current Apps Script before using the POST bridge.")

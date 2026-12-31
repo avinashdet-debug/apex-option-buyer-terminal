@@ -15,6 +15,15 @@ APEX reads exchange observations, ranks option contracts and records paper trade
 | DAILY_LEARN | The archive retains daily totals across sessions. Historical text describes earlier decisions and can reflect older versions. |
 | CONFIG | Keep the bridge and workflow credentials private. Confirm the symbol, expiry, lot size, spread, delta limits and paper settings before a session. |
 
+## Reading exchange time and straddles
+
+The polling interval is a request schedule. NSE can publish repeated or irregular snapshots. The terminal reports the real interval between distinct quotes and the age of the quote at sync. The sidebar also shows the age at its latest check. The feeder requests the primary chain after secondary scans. A later exchange tick is required for another observation.
+
+- FLOW_TAPE columns E and J hold the spot and the spot-ATM call plus put last prices. T and U show the changes since the preceding comparable tick. X and Y show the exchange gap and sync age in seconds. A blank change means there is no comparable reference.
+- The first update of a legacy session preserves the old forward-based changes in Z and recalculates U from the recorded J values at their stored precision. The previous day’s archive and trade journal remain independent.
+- A roll label means the ATM strike changed. Strategy comparisons use the same strike at both timestamps and omit a premium comparison if either leg is missing. The five- and fifteen-minute lookbacks select actual observations by exchange time. The velocity component reduces the weight of moves spanning more than 30 seconds. This creates no extra observations.
+- Run `python verify_live.py` to reconcile the latest ATM legs, changes and intervals. To replay recorded data offline, pipe a JSON array of genuine NSE feeder bundles for one session to `node checks/ticks.js`. Keep data and credentials out of version control.
+
 ## From quote to paper entry
 
 - The bridge checks instrument, expiry, timestamp order and freshness. The normal age limit is three minutes. The closing window allows five. A poll can produce no new observation.

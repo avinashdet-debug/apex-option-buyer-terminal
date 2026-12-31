@@ -1343,52 +1343,6 @@ class NseCurlClient:
             f"/api/option-chain-v3?type={urllib.parse.quote(asset_type)}"
             f"&symbol={urllib.parse.quote(sym)}&expiry={urllib.parse.quote(expiry)}"
         )
-        raw_oc = self.get_json(oc_url)
-
-        try:
-            raw_indices = self.get_json("/api/allIndices")
-        except FEED_ERRORS:
-            raw_indices = None
-
-        try:
-            market_status = self.get_json("/api/marketStatus")
-        except FEED_ERRORS:
-            market_status = None
-
-        fut_idx = FUT_INDEX_MAP.get(sym, "")
-        futures = None
-        if fut_idx:
-            try:
-                futures = self.get_json(f"/api/liveEquity-derivatives?index={urllib.parse.quote(fut_idx)}")
-            except FEED_ERRORS:
-                futures = None
-
-        spot = float((raw_oc.get("records") or {}).get("underlyingValue") or 0)
-        f_rows = (raw_oc.get("filtered") or {}).get("data") or (raw_oc.get("records") or {}).get("data") or []
-        if not f_rows or not (raw_oc.get("records") or {}).get("timestamp"):
-            raise RuntimeError(f"Incomplete NSE option chain for {sym}")
-        trimmed_rows = f_rows
-        if len(f_rows) > 50 and spot > 0:
-            sorted_rows = sorted(f_rows, key=lambda r: float(r.get("strikePrice") or 0))
-            best_i = min(range(len(sorted_rows)), key=lambda i: abs(float(sorted_rows[i].get("strikePrice") or 0) - spot))
-            trimmed_rows = sorted_rows[max(0, best_i - 22) : min(len(sorted_rows), best_i + 23)]
-
-        target_strikes = {_strike_key(r.get("strikePrice")) for r in trimmed_rows if r.get("strikePrice") is not None}
-
-        # Deep NSE v14 Endpoints (each fault-isolated with crisp timeouts so 30s loop stays fast)
-        greek_lookup: dict = {}
-        greek_summary: dict = {}
-        try:
-            raw_greeks = self.get_json(
-                f"/api/NextApi/apiClient/OptionGreekApi?functionName=getOptionGreekTableData"
-                f"&symbol={urllib.parse.quote(sym)}&params=expiryDate={urllib.parse.quote(expiry)}",
-                timeout=10.0,
-                referer="https://www.nseindia.in/market-data/option-greek",
-            )
-            greek_lookup, greek_summary = _extract_option_greeks(raw_greeks, target_strikes)
-        except FEED_ERRORS as err:
-            print(f"[WARN] OptionGreekApi skipped: {err}")
-
         idx_name = INDEX_NAME_MAP.get(sym, "NIFTY 50") if asset_type.strip().lower().startswith("ind") else "NIFTY 50"
         constituents = None
         try:
@@ -1536,31 +1490,6 @@ class NseCurlClient:
         except FEED_ERRORS as err:
             print(f"[WARN] liveInstFlow skipped: {err}")
 
-        option_chain = {
-            "records": {
-                "timestamp": (raw_oc.get("records") or {}).get("timestamp"),
-                "underlyingValue": spot,
-                "expiryDates": (raw_oc.get("records") or {}).get("expiryDates") or [],
-            },
-            "filtered": {
-                "CE": (raw_oc.get("filtered") or {}).get("CE"),
-                "PE": (raw_oc.get("filtered") or {}).get("PE"),
-                "data": trimmed_rows,
-            },
-        }
-
-        all_indices = None
-        if raw_indices:
-            all_indices = {
-                "advances": raw_indices.get("advances"),
-                "declines": raw_indices.get("declines"),
-                "unchanged": raw_indices.get("unchanged"),
-                "data": [
-                    r for r in (raw_indices.get("data") or [])
-                    if str(r.get("index") or r.get("indexSymbol") or "").upper() in KEEP_INDICES
-                ],
-            }
-
         scan_summaries = []
         now_dt = now_ist()
         for scan_sym in scan_list:
@@ -1620,11 +1549,89 @@ class NseCurlClient:
             except FEED_ERRORS as err:
                 logger.debug("Optional data unavailable (%s)", type(err).__name__)
 
+        # Slow optional reports and cross-index scans must not age the quote
+        # waiting to be submitted. Fetch the primary market inputs together,
+        # with the timestamped chain last. Do no further network I/O before return.
+        lot_size = self.lookup_lot_size(sym, expiry)
+        # Deep NSE v14 Endpoints (each fault-isolated with crisp timeouts so 30s loop stays fast)
+        raw_greeks = None
+        try:
+            raw_greeks = self.get_json(
+                f"/api/NextApi/apiClient/OptionGreekApi?functionName=getOptionGreekTableData"
+                f"&symbol={urllib.parse.quote(sym)}&params=expiryDate={urllib.parse.quote(expiry)}",
+                timeout=10.0,
+                referer="https://www.nseindia.in/market-data/option-greek",
+            )
+        except FEED_ERRORS as err:
+            print(f"[WARN] OptionGreekApi skipped: {err}")
+
+        try:
+            raw_indices = self.get_json("/api/allIndices")
+        except FEED_ERRORS:
+            raw_indices = None
+
+        try:
+            market_status = self.get_json("/api/marketStatus")
+        except FEED_ERRORS:
+            market_status = None
+
+        fut_idx = FUT_INDEX_MAP.get(sym, "")
+        futures = None
+        if fut_idx:
+            try:
+                futures = self.get_json(f"/api/liveEquity-derivatives?index={urllib.parse.quote(fut_idx)}")
+            except FEED_ERRORS:
+                futures = None
+
+        raw_oc = self.get_json(oc_url)
+        spot = float((raw_oc.get("records") or {}).get("underlyingValue") or 0)
+        f_rows = (raw_oc.get("filtered") or {}).get("data") or (raw_oc.get("records") or {}).get("data") or []
+        if not f_rows or not (raw_oc.get("records") or {}).get("timestamp"):
+            raise RuntimeError(f"Incomplete NSE option chain for {sym}")
+        trimmed_rows = f_rows
+        if len(f_rows) > 50 and spot > 0:
+            sorted_rows = sorted(f_rows, key=lambda r: float(r.get("strikePrice") or 0))
+            best_i = min(range(len(sorted_rows)), key=lambda i: abs(float(sorted_rows[i].get("strikePrice") or 0) - spot))
+            trimmed_rows = sorted_rows[max(0, best_i - 22) : min(len(sorted_rows), best_i + 23)]
+
+        target_strikes = {_strike_key(r.get("strikePrice")) for r in trimmed_rows if r.get("strikePrice") is not None}
+
+        try:
+            greek_lookup, greek_summary = _extract_option_greeks(raw_greeks, target_strikes)
+        except FEED_ERRORS as err:
+            logger.debug("Could not parse option Greeks (%s)", type(err).__name__)
+            greek_lookup, greek_summary = {}, {}
+
+        option_chain = {
+            "records": {
+                "timestamp": (raw_oc.get("records") or {}).get("timestamp"),
+                "underlyingValue": spot,
+                "expiryDates": (raw_oc.get("records") or {}).get("expiryDates") or [],
+            },
+            "filtered": {
+                "CE": (raw_oc.get("filtered") or {}).get("CE"),
+                "PE": (raw_oc.get("filtered") or {}).get("PE"),
+                "data": trimmed_rows,
+            },
+        }
+
+        all_indices = None
+        if raw_indices:
+            all_indices = {
+                "advances": raw_indices.get("advances"),
+                "declines": raw_indices.get("declines"),
+                "unchanged": raw_indices.get("unchanged"),
+                "data": [
+                    r for r in (raw_indices.get("data") or [])
+                    if str(r.get("index") or r.get("indexSymbol") or "").upper() in KEEP_INDICES
+                ],
+            }
+
         return {
             "symbol": sym,
             "assetType": asset_type,
             "expiry": expiry,
-            "lotSize": self.lookup_lot_size(sym, expiry),
+            "lotSize": lot_size,
             "contractInfo": contract_info,
             "optionChain": option_chain,
             "allIndices": all_indices,
