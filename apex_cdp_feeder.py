@@ -309,7 +309,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   const isChartEligible = !!cfg.idxName;
   const cachedChart = isChartEligible ? window.__apexChartCache[cfg.idxName] : null;
   const cachedVix = window.__apexChartCache['INDIA VIX'];
-  const needChart = isChartEligible && (!cachedChart || (Date.now() - cachedChart.at) > 90000);
+  const needChart = isChartEligible && (!cachedChart || (Date.now() - cachedChart.at) > (cfg.symbol === 'NIFTY' ? 20000 : 60000));
   const needVix = !cachedVix || (Date.now() - cachedVix.at) > 90000;
   const needPreOpen = !window.__apexPreOpenFo || (window.__apexPreOpenFo.day !== new Date().toISOString().slice(0, 10) && (Date.now() - (window.__apexPreOpenFo.failAt || 0)) > 120000);
   const needInst = !window.__apexInstCache || (Date.now() - window.__apexInstCache.at) > 60000;
@@ -471,9 +471,13 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     }};
     const [er15, path15, cnt15] = winEr(900000);
     const mark = new Date(lastTs), ref5 = pxAt(300000), ref15 = pxAt(900000);
+    const tickPrices = nm.filter(([t,x]) => t === quoteWall && x > 0).map(([,x]) => x);
     const minChopPath = 28 * (currPx > 0 ? currPx / 25000 : 1);
     return {{
       timestamp: mark.toUTCString().slice(5,16).replace(/ /g,'-') + ' ' + mark.toISOString().slice(11,19),
+      index: rawCh.identifier,
+      tickRange: tickPrices.length ? [Math.min(...tickPrices),Math.max(...tickPrices)] : null,
+      tickCount: tickPrices.length,
       sessionOpen: firstTs - openWall <= 60000 ? nm[0][1] : null,
       orbReady: firstTs - openWall <= 60000 && lastTs - openWall >= 900000 && orbPts.length > 0,
       orb15High: orbPts.length ? Math.max(...orbPts) : currPx,
@@ -487,12 +491,12 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     }};
   }};
   let chartMetrics = (isChartEligible && cachedChart) ? cachedChart.data : null;
-  if (isChartEligible && rawChart) {{
+  if (isChartEligible && rawChart && rawChart.identifier === cfg.idxName) {{
     const cm = extractChartMetrics(rawChart);
     if (cm) {{ chartMetrics = cm; window.__apexChartCache[cfg.idxName] = {{ at: Date.now(), data: cm }}; }}
   }}
   let vixMetrics = cachedVix ? cachedVix.data : null;
-  if (rawVixChart) {{
+  if (rawVixChart && rawVixChart.identifier === 'INDIA VIX') {{
     const vm = extractChartMetrics(rawVixChart);
     if (vm) {{ vixMetrics = vm; window.__apexChartCache['INDIA VIX'] = {{ at: Date.now(), data: vm }}; }}
   }}

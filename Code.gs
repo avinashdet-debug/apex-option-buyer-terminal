@@ -51,7 +51,7 @@ const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
 // Allow a full session at the minimum 10 s interval, including the closing tick.
 const MAX_TAPE_ROWS = 2400;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
-const BUILD_ID = '2026.12.31-r5';
+const BUILD_ID = '2026.12.31-r6';
 const TERMINAL_COL_WIDTHS = [161, 107, 79, 75, 92, 90, 78, 122, 88, 94, 97, 101, 81, 138];
 const PAPER_TITLE = 'APEX   /   PAPER JOURNAL     •     Entry at ask, exit at bid     •     Trailing, reversal, time and loss limits     •     Before costs';
 const PERF_TITLE = 'APEX   /   PAPER PERFORMANCE';
@@ -2355,6 +2355,26 @@ function asOfInput_(input, quote, field) {
   return ts && tick && sessionDate_(raw) === sessionDate_(quote) && upper <= tick && tick - ts <= 180000 ? input : null;
 }
 
+// The underlyingValue embedded in an option chain can change while NSE
+// retains the same options timestamp. Use the chart to check strike identity.
+// This never changes the reported spot, selected premiums, or a position exit.
+function confirmNiftyAtm_(chart, timestamp, strikes, idx) {
+  const range = chart && chart.tickRange;
+  if (!chart || chart.index !== 'NIFTY 50' || chart.timestamp !== timestamp ||
+      !(chart.tickCount > 0) || !Array.isArray(range) || range.length !== 2 ||
+      !range.every(v => Number.isFinite(v) && v > 0) || range[0] > range[1]) {
+    return {confirmed:false, reason:'Waiting for NIFTY index prints at the option timestamp'};
+  }
+  const [low, high] = range;
+  const strike = strikes[idx];
+  const confirmed = (idx === 0 || 2 * low > strikes[idx-1] + strike) &&
+    (idx === strikes.length - 1 || 2 * high < strike + strikes[idx+1]);
+  const bounds = low.toFixed(2) + '–' + high.toFixed(2);
+  return {confirmed, low, high, count:chart.tickCount,
+    reason:confirmed ? 'NIFTY index ' + bounds + ' confirms ATM ' + strike :
+      'Index ' + bounds + ' does not confirm chain ATM ' + strike + ' at this second'};
+}
+
 function expiryTotals_(rows, filtered, spot) {
   const strikes = new Set();
   const stats = {strikes:rows.length, ce:0, pe:0, ceChange:0, peChange:0, ceVol:0, peVol:0};
@@ -2524,6 +2544,8 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const strikeList = sortedRows.map((r) => Number(r.strikePrice));
   const atmIdx = findClosestIndex_(strikeList, spot);
   const atmStrike = strikeList[atmIdx];
+  const indexCheck = symbol === 'NIFTY' ? confirmNiftyAtm_(chartMetrics, nseTimestamp, strikeList, atmIdx) : null;
+  if (indexCheck) inputAudit.indexCheck = indexCheck;
   const atmRow = sortedRows[atmIdx] || {};
   const atmCe = atmRow.CE || {};
   const atmPe = atmRow.PE || {};
@@ -2767,6 +2789,14 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     conviction.verdictFg = '#fde047';
   }
 
+  if (indexCheck && !indexCheck.confirmed && isMarketOpenStatus_(mktInfo.marketStatus)) {
+    conviction.verdict = 'WAIT — ATM UNCONFIRMED';
+    conviction.verdictReason = indexCheck.reason;
+    conviction.verdictTone = 'neutral';
+    conviction.verdictBg = '#1e293b';
+    conviction.verdictFg = '#fde047';
+  }
+
   // Top 3 CE & Top 3 PE Best Contracts for Option Buyers
   const picks = selectTopBuyerContracts_(nearSlice, cfg, spot, lotSize, callWall, putWall);
 
@@ -2780,7 +2810,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   // Paper Trading Engine (2-Stage Ratchet + Chop Hysteresis + Anti-Chase Cooldown + Fast Stall Exit + v25 Day-Open/Late-Day Guards)
   const paperSummary = runPaperTradeEngine_(ss, cfg, props, {
     nowMs: syncMs,
-    tickMs, tickSeconds: change.seconds,
+    tickMs, tickSeconds: change.seconds, indexCheck,
     istNowStr: istNowStr,
     isFreshNseTick: isFreshNseTick,
     symbol: symbol,
@@ -3797,6 +3827,11 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   }
 
   // 3. Look for new clean option buyer entry (Chop Hysteresis + Distinct-Tick Persistence + Anti-Chase Cooldown)
+  if (state.indexCheck && !state.indexCheck.confirmed) {
+    props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
+    summary.reason = state.indexCheck.reason;
+    return summary;
+  }
   if (state.isFreshNseTick === false) {
     props.deleteProperty(PROP_KEYS.SIGNAL_STREAK);
     summary.reason = 'Incomplete or stale quotes';
@@ -4100,6 +4135,8 @@ function renderTerminalSheet_(ctx) {
 
   const statusText = ctx.mktInfo.marketStatus || 'UNKNOWN';
   const gapText = ctx.change.seconds ? 'Tick gap ' + ctx.change.seconds + 's' : 'Awaiting comparable tick';
+  const atmCheck = ctx.inputAudit.indexCheck;
+  const checkText = atmCheck ? (atmCheck.confirmed ? '   •   ATM confirmed' : '   •   ATM unconfirmed') : '';
   const showChange = (price, change) => price > 0
     ? price.toFixed(2) + (change == null ? '' : ' (' + fmtSigned_(change, 2) + ')') : 'N/A';
   sh.getRange('A2:N2').setValues([[
@@ -4118,7 +4155,7 @@ function renderTerminalSheet_(ctx) {
     .setBackground(ctx.conviction.verdictBg)
     .setFontColor(ctx.conviction.verdictFg);
   sh.getRange('F3:N3').setValue(ctx.conviction.verdictReason);
-  setStatusLine_(sh, gapText + '   •   ' + ctx.inputAudit.totals.strikes + ' strikes    •    PAPER   /   ' + ctx.paperSummary.detail + '    •    ' + ctx.blockStatus.label +
+  setStatusLine_(sh, gapText + checkText + '   •   ' + ctx.inputAudit.totals.strikes + ' strikes    •    PAPER   /   ' + ctx.paperSummary.detail + '    •    ' + ctx.blockStatus.label +
     (ctx.blockStatus.eligible ? ' counted' : ' excluded'), /^(OPEN|ENTERED)/.test(ctx.paperSummary.status));
 
   const gexRegime = ctx.totalNetGex < 0 ? 'SHORT GAMMA (TREND)' : 'LONG GAMMA (PIN)';
@@ -4129,7 +4166,7 @@ function renderTerminalSheet_(ctx) {
 
   const ffmcTag = ctx.indicesInfo.breadth.ffmcUpPct != null ? ' (' + Math.round(ctx.indicesInfo.breadth.ffmcUpPct) + '%wt)' : '';
   const leftBlock = [
-    ['Spot / tick Δ', showChange(ctx.spot, ctx.change.spot), 'Futures LTP', ctx.futObj.ltp ? ctx.futObj.ltp.toFixed(2) + ' (' + fmtSigned_(ctx.futObj.pChange, 2) + '%)' : 'N/A', 'Basis (Fut-Spot)', ctx.futObj.ltp ? fmtSigned_(ctx.futObj.basis, 2) : 'N/A', ''],
+    ['Chain spot / Δ', showChange(ctx.spot, ctx.change.spot), 'Futures LTP', ctx.futObj.ltp ? ctx.futObj.ltp.toFixed(2) + ' (' + fmtSigned_(ctx.futObj.pChange, 2) + '%)' : 'N/A', 'Basis (Fut-Spot)', ctx.futObj.ltp ? fmtSigned_(ctx.futObj.basis, 2) : 'N/A', ''],
     ['India VIX (Chg%)', ctx.indicesInfo.vix.last ? ctx.indicesInfo.vix.last.toFixed(2) + ' (' + fmtSigned_(ctx.indicesInfo.vix.percentChange, 2) + '%)' : 'N/A', 'Futures OI', ctx.futObj.oi ? fmtLakh_(ctx.futObj.oi) : 'N/A', 'Fut Volume', ctx.futObj.volume ? fmtLakh_(ctx.futObj.volume) : 'N/A', ''],
     ['ATM Strike', ctx.atmStrike, ctx.change.rolled ? 'ATM Straddle (roll)' : 'ATM Straddle', showChange(ctx.atmStraddle, ctx.change.atm), 'Implied Move', ctx.atmStraddle ? '±' + ctx.impliedMovePts.toFixed(0) + ' (' + ctx.impliedMovePct.toFixed(2) + '%)' : 'N/A', ''],
     ['Synthetic Spot', ctx.syntheticSpot.toFixed(1), 'PCR (Total OI)', ctx.pcrOi.toFixed(2), 'PCR (ChgOI)', ctx.pcrChgOi == null ? 'N/A' : ctx.pcrChgOi.toFixed(2), ''],
@@ -4208,7 +4245,7 @@ function renderTerminalSheet_(ctx) {
       ? '🔎 LIVE DECODER (' + ctx.liveDecoder.window + '): ' + ctx.liveDecoder.summary
       : '🔎 LIVE DECODER: Warming up tick/5m strike deltas...';
     const clocks = Object.entries(ctx.inputAudit.times).map(([key,ts]) => key + ' ' + (ts ? ts.split(' ').pop() : '—'));
-    const parts = [];
+    const parts = atmCheck ? [atmCheck.reason] : [];
     if (ctx.smartMoney && ctx.smartMoney.partDate) {
       const fiiVolTag = ctx.smartMoney.volAsOf ? ' (Vol ' + ctx.smartMoney.volAsOf + ' ' + fmtLakh_(ctx.smartMoney.fiiFutIdxVolNet) + ')' : '';
       const stkTag = ctx.smartMoney.fiiFutStkNet ? ' | StkFut: ' + fmtLakh_(ctx.smartMoney.fiiFutStkNet) : '';

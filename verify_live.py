@@ -43,6 +43,14 @@ def check_source_quote(quote, row):
         raise SystemExit("Recorded open interest disagrees with the verified expiry.")
     lags = {}
     times = dict(audit["times"])
+    if row["symbol"] == "NIFTY":
+        index = audit.get("indexCheck") or {}
+        if not isinstance(index.get("confirmed"), bool):
+            raise SystemExit("Missing NIFTY ATM confirmation status.")
+        if index["confirmed"] and (times.get("chart") != raw["timestamp"] or not index.get("count")
+                                   or not 0 < index["low"] <= index["high"]):
+            raise SystemExit("NIFTY ATM confirmation lacks same-second chart evidence.")
+        print(index.get("reason"), flush=True)
     times.update({scan["symbol"]: scan["timestamp"] for scan in audit.get("scans", [])})
     for key, stamp in times.items():
         if not stamp:

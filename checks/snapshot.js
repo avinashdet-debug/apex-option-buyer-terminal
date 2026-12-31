@@ -64,6 +64,17 @@ if (Date.now() - tick > 180000) assert.equal(current.error, 'Stale or future NSE
 const spot = Number(records.underlyingValue);
 const atmIndex = gas.findClosestIndex_(filtered.data.map(r => r.strikePrice), spot);
 const atm = filtered.data[atmIndex];
+if (b.symbol === 'NIFTY') {
+  const strikes = filtered.data.map(r => Number(r.strikePrice));
+  const result = gas.confirmNiftyAtm_(b.chartMetrics, records.timestamp, strikes, atmIndex);
+  const chart = b.chartMetrics;
+  const range = chart?.tickRange;
+  const unique = value => strikes.every(k => k === atm.strikePrice || Math.abs(value-k) > Math.abs(value-atm.strikePrice));
+  const exact = !!(chart && chart.index === 'NIFTY 50' && chart.timestamp === records.timestamp &&
+    chart.tickCount && range && range.every(unique));
+  assert.equal(result.confirmed, exact);
+  console.log(result.reason);
+}
 const premium = gas.premiumSum_(atm.CE.lastPrice, atm.PE.lastPrice);
 assert.equal(premium, Number((Number(atm.CE.lastPrice) + Number(atm.PE.lastPrice)).toFixed(2)));
 assert.ok(premium > 0);

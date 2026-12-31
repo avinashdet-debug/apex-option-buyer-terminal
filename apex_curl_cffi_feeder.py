@@ -349,6 +349,9 @@ def _extract_chart_metrics(raw_chart: dict | None, asof: datetime) -> dict | Non
     ]
     if len(nm_pts) < 2 or cutoff - nm_pts[-1][0] > 180_000:
         return None
+    # A single exchange second can contain many index prints. Retain its
+    # observed range, never an average or a substituted option-chain spot.
+    prices_at_tick = [price for ts, price in nm_pts if ts == cutoff and price > 0]
     sess_open = nm_pts[0][1] if nm_pts[0][0] - first_ts <= 60_000 else None
     last_ts, curr_px = nm_pts[-1]
     prices = [p[1] for p in nm_pts]
@@ -401,6 +404,9 @@ def _extract_chart_metrics(raw_chart: dict | None, asof: datetime) -> dict | Non
     min_chop_path = 28.0 * spot_scale
     return {
         "timestamp": datetime.fromtimestamp(last_ts / 1000, timezone.utc).strftime("%d-%b-%Y %H:%M:%S"),
+        "index": raw_chart.get("identifier"),
+        "tickRange": [min(prices_at_tick), max(prices_at_tick)] if prices_at_tick else None,
+        "tickCount": len(prices_at_tick),
         "sessionOpen": round(sess_open, 2) if sess_open is not None else None,
         "sessionHigh": round(sess_high, 2),
         "sessionLow": round(sess_low, 2),
@@ -1427,27 +1433,6 @@ class NseCurlClient:
             except FEED_ERRORS as err:
                 print(f"[WARN] marketWatchApi skipped: {err}")
 
-        # Keep the original points until the primary snapshot fixes the upper time bound.
-        chart_idx = INDEX_NAME_MAP.get(sym) if asset_type.lower().startswith("ind") else None
-        charts = {}
-        for name in (chart_idx, "INDIA VIX"):
-            if not name:
-                continue
-            with self._cache_lock:
-                cached = self._chart_cache.get(name)
-            if cached and time.monotonic() - cached[0] < 60:
-                charts[name] = cached[1]
-                continue
-            try:
-                raw = self.get_json("/api/chart-databyindex-dynamic?index=" + urllib.parse.quote(name),
-                                    timeout=12.0, referer="https://www.nseindia.in/")
-                if raw.get("grapthData"):
-                    charts[name] = raw
-                    with self._cache_lock:
-                        self._chart_cache[name] = (time.monotonic(), raw)
-            except FEED_ERRORS as err:
-                logger.debug("Chart unavailable for %s (%s)", name, type(err).__name__)
-
         preopen_fo = self.load_preopen_fo()
         daily_meta = self.load_daily_meta()
         rv_pct = (daily_meta.get("rvMap") or {}).get(sym)
@@ -1634,6 +1619,27 @@ class NseCurlClient:
                 futures = self.get_json(f"/api/liveEquity-derivatives?index={urllib.parse.quote(fut_idx)}")
             except FEED_ERRORS:
                 futures = None
+
+        # Keep the original points until the primary snapshot fixes the upper time bound.
+        chart_idx = INDEX_NAME_MAP.get(sym) if asset_type.lower().startswith("ind") else None
+        charts = {}
+        for name in ("INDIA VIX", chart_idx):
+            if not name:
+                continue
+            with self._cache_lock:
+                cached = self._chart_cache.get(name)
+            if cached and time.monotonic() - cached[0] < (20 if name == "NIFTY 50" else 60):
+                charts[name] = cached[1]
+                continue
+            try:
+                raw = self.get_json("/api/chart-databyindex-dynamic?index=" + urllib.parse.quote(name),
+                                    timeout=12.0, referer="https://www.nseindia.in/")
+                if raw.get("grapthData") and raw.get("identifier") == name:
+                    charts[name] = raw
+                    with self._cache_lock:
+                        self._chart_cache[name] = (time.monotonic(), raw)
+            except FEED_ERRORS as err:
+                logger.debug("Chart unavailable for %s (%s)", name, type(err).__name__)
 
         # A stable request URL can serve the previous publication for an extra
         # minute. Request the current chain once. Only records.timestamp dates it.
