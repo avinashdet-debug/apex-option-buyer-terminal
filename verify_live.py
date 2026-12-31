@@ -17,6 +17,31 @@ def exchange_time(clock):
     return datetime.strptime(clock + "+0530", "%H:%M:%S%z")
 
 
+def check_source_quote(quote, row):
+    """Never compare two different HTTP requests as if they were one NSE publication."""
+    raw = quote.get("sourceQuote")
+    if not raw:
+        if quote.get("source") == "CFFI-LIVE":
+            raise SystemExit("Live feeder quote missing its original exchange observation.")
+        print("No original NSE observation for this feed. Only checking the sheet.", flush=True)
+        return
+    expected = {
+        "symbol": row["symbol"], "expiry": quote["expiry"], "timestamp": quote["nse"],
+        "spot": row["spot"], "strike": row["strike"], "call": quote["call"],
+        "put": quote["put"], "total": row["atm"],
+    }
+    if any(raw.get(k) != value for k, value in expected.items()):
+        raise SystemExit("Original NSE response differs from the saved quote or tape.")
+    tick = datetime.strptime(raw["timestamp"] + "+0530", "%d-%b-%Y %H:%M:%S%z")
+    exchange_ms = int(tick.timestamp()) * 1000
+    age = raw["receivedMs"] - exchange_ms
+    sync = quote["syncMs"] - exchange_ms
+    if age < 0 or age != raw["ageMs"] or sync < age or sync // 1000 != row["age"]:
+        raise SystemExit("Exchange, feeder receipt and Apps Script sync clocks disagree.")
+    print(f"Same NSE observation verified. Age at fetch {age / 1000:.3f}s, "
+          f"fetch to sync {(sync - age) / 1000:.3f}s, age at sync {sync / 1000:.3f}s.", flush=True)
+
+
 def check_display(alignment, revision):
     """Reconcile the actual terminal cells, recorded tick and Apps Script state."""
     row = alignment["tail"][-1]
@@ -25,6 +50,7 @@ def check_display(alignment, revision):
         raise SystemExit("The recorded tick and current Apps Script state are out of sync.")
     if row["time"] != quote["nse"].split()[-1] or row["strike"] != quote["strike"]:
         raise SystemExit("The exchange timestamp or ATM strike differs from the tape.")
+    check_source_quote(quote, row)
     premium = Decimal(str(quote["call"])) + Decimal(str(quote["put"]))
     if premium != Decimal(str(quote["atm"])) or premium != Decimal(str(row["atm"])):
         raise SystemExit("ATM call + put differs from the recorded price.")

@@ -51,7 +51,7 @@ const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
 // Allow a full session at the minimum 10 s interval, including the closing tick.
 const MAX_TAPE_ROWS = 2400;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
-const BUILD_ID = '2026.12.31-r2';
+const BUILD_ID = '2026.12.31-r3';
 const TERMINAL_COL_WIDTHS = [161, 107, 79, 75, 92, 90, 78, 122, 88, 94, 97, 101, 81, 138];
 const PAPER_TITLE = 'APEX   /   PAPER JOURNAL     •     Entry at ask, exit at bid     •     Trailing, reversal, time and loss limits     •     Before costs';
 const PERF_TITLE = 'APEX   /   PAPER PERFORMANCE';
@@ -1559,7 +1559,8 @@ function layoutStatus_(ss) {
   return {ok:true, revision:BUILD_ID, info, charts, timeline, installed:!!ready,
     alignment:{tail, quote:{cycle:state.cycle, nse:state.nseTimestamp, sync:state.istNowStr,
       strike:state.atmStrike, call:state.atmCallLtp, put:state.atmPutLtp, atm:state.atmStraddle,
-      delta:state.dAtmTick, gap:state.tickSeconds, age:state.ageAtSync, revision:state.revision},
+      delta:state.dAtmTick, gap:state.tickSeconds, age:state.ageAtSync, revision:state.revision,
+      symbol:state.symbol, expiry:state.expiry, syncMs:state.syncMs, source:state.source, sourceQuote:state.sourceQuote},
       spot:terminal.getRange('B6').getDisplayValue(), atm:terminal.getRange('D8').getDisplayValue(),
       sync:terminal.getRange('L2').getDisplayValue(), tapeHeaders:tape.getRange('T2:Z2').getDisplayValues()[0]},
     performance: { days:report.daily.length, trades:report.count, wins:report.wins, pnl:report.pnl, drawdown:report.drawdown, share:report.share },
@@ -1874,7 +1875,7 @@ function handleStatusHeartbeat_(body) {
   if (term) {
     term.getRange('B2').setValue(String(body.statusLabel || 'SLEEPING')).setFontColor('#fbbf24');
     term.getRange('J2').setValue(istNowStr);
-    term.getRange('N2').setValue(String(body.source || 'AUTO-SCHEDULER'));
+    term.getRange('M2:N2').setValues([['FEED MODE',String(body.source || 'AUTO-SCHEDULER')]]);
     term.getRange('A3:E3').setValue(String(body.bannerTitle || '🌙 MARKET CLOSED / AUTO-STANDBY')).setBackground('#1e293b').setFontColor('#fde047');
     term.getRange('F3:N3').setValue(String(body.message || 'Auto-resumes at next NSE session open.'));
   }
@@ -2320,6 +2321,27 @@ function ingestSnapshot_(payload, sourceLabel) {
   return processIncomingSnapshot_(payload, sourceLabel, cfg);
 }
 
+// Compare what the Python client read before trimming with the exact contract
+// the terminal will render. Copy only known values into the persisted state.
+function matchSourceQuote_(payload, rows, records) {
+  const q = payload.sourceQuote;
+  if (!q) return null;
+  const spot = Number(records.underlyingValue);
+  const strikes = rows.map(r => Number(r.strikePrice)).sort((a,b) => a-b);
+  const strike = strikes[findClosestIndex_(strikes, spot)];
+  const atm = rows.find(r => Number(r.strikePrice) === strike);
+  if (!atm || !atm.CE || !atm.PE) return null;
+  const call = Number(atm.CE.lastPrice), put = Number(atm.PE.lastPrice);
+  const total = premiumSum_(call, put);
+  const ageMs = q.receivedMs - parseNseTimestamp_(records.timestamp);
+  if (q.symbol !== payload.symbol || q.expiry !== payload.expiry || q.timestamp !== records.timestamp ||
+      !Number.isSafeInteger(q.receivedMs) || q.ageMs !== ageMs || ageMs < 0 ||
+      !(spot > 0 && total > 0) || q.spot !== spot || q.strike !== strike ||
+      q.call !== call || q.put !== put || q.total !== total) return null;
+  return {symbol:q.symbol, expiry:q.expiry, timestamp:q.timestamp, receivedMs:q.receivedMs,
+    ageMs, spot, strike, call, put, total};
+}
+
 function validateSnapshot_(payload, cfg, now, prev, eodWindow) {
   const oc = payload.optionChain || {};
   const records = oc.records || {};
@@ -2354,6 +2376,13 @@ function validateSnapshot_(payload, cfg, now, prev, eodWindow) {
   }
   if (!resolveLotSize_(symbol, cfg.lotSizeOverride, payload.lotSize)) {
     return { ok: false, error: 'Missing contract lot size. Check NSE lot data or set Lot Size Override.' };
+  }
+  if (payload.sourceQuote || payload.source === 'CFFI-LIVE') {
+    const checked = matchSourceQuote_(payload, rows, records);
+    if (!checked || checked.receivedMs > now.getTime() + 2000) {
+      return { ok:false, error:'NSE timestamp or ATM quote mismatch' };
+    }
+    payload.sourceQuote = checked;
   }
   return { ok: true };
 }
@@ -2750,7 +2779,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     cfg: cfg,
     cycle: cycle,
     latencyMs: latencyMs,
-    change, ageSeconds,
+    change, ageSeconds, syncMs, sourceQuote:payload.sourceQuote || null,
     source: sourceLabel,
     istNowStr: istNowStr,
     nseTimestamp: nseTimestamp,
@@ -4009,7 +4038,8 @@ function renderTerminalSheet_(ctx) {
     'NSE TICK', ctx.nseTimestamp,
     'LAST SYNC (IST)', ctx.istNowStr,
     'CYCLE / AGE AT SYNC', '#' + ctx.cycle + ' · ' + ctx.ageSeconds + 's',
-    'FEED MODE', ctx.source,
+    ctx.sourceQuote ? 'AGE AT FETCH' : 'FEED MODE',
+    ctx.sourceQuote ? 'NSE · ' + (ctx.sourceQuote.ageMs / 1000).toFixed(1) + 's' : ctx.source,
   ]]);
 
   sh.getRange('A3:E3')
@@ -5065,6 +5095,8 @@ function buildUiStateSummary_(ctx) {
     istNowStr: ctx.istNowStr,
     nseTimestamp: ctx.nseTimestamp,
     source: ctx.source,
+    sourceQuote: ctx.sourceQuote,
+    syncMs: ctx.syncMs,
     symbol: ctx.symbol,
     expiry: ctx.expiry,
     expiries: ctx.expiries.slice(0, 6),

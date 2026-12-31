@@ -31,6 +31,7 @@ import time
 import urllib.parse
 import zipfile
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -101,6 +102,39 @@ MONTH_MAP = {
 
 def now_ist() -> datetime:
     return datetime.now(IST)
+
+
+def capture_nse_quote(chain: dict, symbol: str, expiry: str, received_ms: int) -> dict:
+    """Measure the original chain before trimming or calculating any strategy fields."""
+    records = chain["records"]
+    tick = datetime.strptime(records["timestamp"], "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST)
+    tick_ms = int(tick.timestamp()) * 1000
+    spot = Decimal(str(records["underlyingValue"]))
+    rows = (chain.get("filtered") or {}).get("data") or records.get("data") or []
+    if not rows or spot <= 0:
+        raise ValueError("NSE returned no spot or strikes")
+
+    def distance(row):
+        strike = Decimal(str(row["strikePrice"]))
+        return abs(strike - spot), strike
+
+    atm = min(rows, key=distance)
+    expiry_num = datetime.strptime(expiry, "%d-%b-%Y").replace(tzinfo=IST).strftime("%d-%m-%Y")
+    for side in ("CE", "PE"):
+        leg = atm.get(side) or {}
+        if (leg.get("underlying") != symbol or leg.get("expiryDate") not in (expiry, expiry_num)
+                or leg.get("strikePrice") != atm["strikePrice"]):
+            raise ValueError("Unmatched NSE ATM contract")
+    call = Decimal(str(atm["CE"]["lastPrice"]))
+    put = Decimal(str(atm["PE"]["lastPrice"]))
+    if min(call, put) <= 0:
+        raise ValueError("Missing NSE ATM premium")
+    return {
+        "symbol": symbol, "expiry": expiry, "timestamp": records["timestamp"],
+        "receivedMs": received_ms, "ageMs": received_ms - tick_ms,
+        "spot": float(spot), "strike": atm["strikePrice"], "call": float(call),
+        "put": float(put), "total": float(call + put),
+    }
 
 
 def parse_nse_holiday_date(s: str) -> date | None:
@@ -1583,7 +1617,11 @@ class NseCurlClient:
             except FEED_ERRORS:
                 futures = None
 
-        raw_oc = self.get_json(oc_url)
+        # A stable request URL can serve the previous publication for an extra
+        # minute. Request the current chain once. Only records.timestamp dates it.
+        raw_oc = self.get_json(f"{oc_url}&_={time.time_ns() // 1_000_000}")
+        received_ms = time.time_ns() // 1_000_000
+        source_quote = capture_nse_quote(raw_oc, sym, expiry, received_ms)
         spot = float((raw_oc.get("records") or {}).get("underlyingValue") or 0)
         f_rows = (raw_oc.get("filtered") or {}).get("data") or (raw_oc.get("records") or {}).get("data") or []
         if not f_rows or not (raw_oc.get("records") or {}).get("timestamp"):
@@ -1634,6 +1672,7 @@ class NseCurlClient:
             "lotSize": lot_size,
             "contractInfo": contract_info,
             "optionChain": option_chain,
+            "sourceQuote": source_quote,
             "allIndices": all_indices,
             "marketStatus": market_status,
             "futures": futures,
@@ -1900,7 +1939,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
 
             bundle = nse.fetch_bundle(symbol, asset_type, expiry_mode, scan_symbols)
             bundle["token"] = token
-            bundle["source"] = "CURL-CFFI-30s"
+            bundle["source"] = "CFFI-LIVE"
             bundle["foHolidays"] = {d.isoformat(): desc for d, desc in holidays.items()}
             bundle["nextHoliday"] = nex_hol
             bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"

@@ -13,11 +13,13 @@ const b = input.bundle;
 const { records, filtered } = b.optionChain;
 const tick = gas.parseNseTimestamp_(records.timestamp);
 assert.ok(tick && records.underlyingValue > 0 && filtered.data.length);
-// Replay at the recorded exchange time, then compare against the actual clock.
-const replay = gas.validateSnapshot_(b, input, new Date(tick));
+// Replay at the recorded receipt time, then compare against the actual clock.
+const received = new Date(b.sourceQuote?.receivedMs ?? tick);
+const original = b.sourceQuote;
+const replay = gas.validateSnapshot_(b, input, received);
 assert.ok(replay.ok && !replay.skipped, replay.error || replay.skipped);
 const recorded = {symbol: b.symbol, expiry: b.expiry, nseTimestamp: records.timestamp};
-const duplicate = gas.validateSnapshot_(b, input, new Date(tick), recorded);
+const duplicate = gas.validateSnapshot_(b, input, received, recorded);
 assert.equal(duplicate.skipped, 'Duplicate NSE tick');
 const current = gas.validateSnapshot_(b, input, new Date());
 const market = gas.extractMarketStatus_(b.marketStatus, b.giftNifty, records.timestamp);
@@ -30,6 +32,15 @@ const atm = filtered.data[atmIndex];
 const premium = gas.premiumSum_(atm.CE.lastPrice, atm.PE.lastPrice);
 assert.equal(premium, Number((Number(atm.CE.lastPrice) + Number(atm.PE.lastPrice)).toFixed(2)));
 assert.ok(premium > 0);
+if (b.sourceQuote) {
+  const q = original;
+  assert.deepEqual([q.symbol, q.expiry, q.timestamp, q.spot, q.strike, q.call, q.put, q.total],
+    [b.symbol, b.expiry, records.timestamp, spot, atm.strikePrice, atm.CE.lastPrice, atm.PE.lastPrice, premium]);
+  assert.equal(q.ageMs, q.receivedMs - tick);
+  assert.ok(q.ageMs >= 0);
+  console.log('Raw NSE and processed chain agree on', q.timestamp, q.strike, q.call, q.put, q.total,
+    'age at fetch', q.ageMs, 'ms');
+}
 const forward = atm.strikePrice + Number(atm.CE.lastPrice) - Number(atm.PE.lastPrice);
 const years = gas.computeTimeToExpiry_(b.expiry, records.timestamp).years;
 const iv = gas.atmVolatilities_(atm.CE, atm.PE, forward, atm.strikePrice, years, 0);
