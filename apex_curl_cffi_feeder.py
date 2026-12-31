@@ -9,7 +9,7 @@ Runs completely headless with Chrome TLS/JA3/HTTP2 impersonation (curl_cffi):
          Script Web App doPost(e), ideal on an always-on Cloud VM / VPS / Docker.
       2) Cloud HTTP Relay Mode (--server --port 8080): serves live JSON bundles at
          GET /bundle for Google Apps Script's own 1-minute cloud triggers.
-  - Built-in IST Auto-Scheduler (08:40 arm -> 09:15:00 ON -> 15:30:30 EOD + OFF)
+  - Built-in IST Auto-Scheduler (08:40 arm -> 09:15:00 ON -> 15:45:30 EOD + OFF)
     with live /api/holiday-master (FO) & /api/marketStatus special-session support.
 """
 
@@ -104,8 +104,19 @@ def now_ist() -> datetime:
     return datetime.now(IST)
 
 
+def exchange_datetime(value: str | None) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M"):
+        try:
+            return datetime.strptime(value.strip(), fmt).replace(tzinfo=IST)
+        except ValueError:
+            continue
+    return None
+
+
 def capture_nse_quote(chain: dict, symbol: str, expiry: str, received_ms: int) -> dict:
-    """Measure the original chain before trimming or calculating any strategy fields."""
+    """Measure the original chain before calculating any strategy fields."""
     records = chain["records"]
     tick = datetime.strptime(records["timestamp"], "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST)
     tick_ms = int(tick.timestamp()) * 1000
@@ -167,7 +178,7 @@ def _normalize_iv_pct(raw_val) -> float:
 
 
 def _extract_option_greeks(raw_greeks: dict | None, target_strikes: set[str]) -> tuple[dict, dict]:
-    """Extract exchange IV-VWAP & 2nd-order Greeks for trimmed option-chain strikes."""
+    """Extract exchange IV-VWAP & 2nd-order Greeks for the selected option expiry."""
     by_key: dict[str, dict] = {}
     rows = (raw_greeks or {}).get("data") or []
     spot = _num((raw_greeks or {}).get("underlyingValue"), 0.0)
@@ -288,7 +299,9 @@ def _extract_constituents(raw_mw: dict | None, index_label: str) -> dict | None:
             calc_dec += 1
         else:
             calc_unch += 1
-        w = ffmc if ffmc > 0 else 1.0
+        if ffmc <= 0:
+            continue
+        w = ffmc
         sum_ffmc += w
         sum_ffmc_chg += w * pchg
         if pchg > 0:
@@ -317,42 +330,38 @@ def _extract_constituents(raw_mw: dict | None, index_label: str) -> dict | None:
         "advances": adv,
         "declines": dec,
         "unchanged": unch,
-        "ffmcUpPct": round(100.0 * up_ffmc / sum_ffmc, 1) if sum_ffmc > 0 else 50.0,
+        "ffmcUpPct": round(100.0 * up_ffmc / sum_ffmc, 1) if sum_ffmc > 0 else None,
         "ffmcWeightedChgPct": round(sum_ffmc_chg / sum_ffmc, 3) if sum_ffmc > 0 else 0.0,
         "topDrivers": top_drivers,
     }
 
 
-def _extract_chart_metrics(raw_chart: dict | None) -> dict | None:
-    """Compute ORB-15m and 30s-resampled 5m/15m Efficiency Ratio from 1s NSE ticks."""
-    pts_raw = (raw_chart or {}).get("grapthData") or []
+def _extract_chart_metrics(raw_chart: dict | None, asof: datetime) -> dict | None:
+    """NSE chart epochs encode the IST wall clock as UTC. Match the chain's session."""
+    wall = asof.astimezone(IST).replace(tzinfo=timezone.utc)
+    cutoff = int(wall.timestamp()) * 1000
+    first_ts = int(wall.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()) * 1000
     nm_pts = [
         (int(p[0]), float(p[1]))
-        for p in pts_raw
+        for p in (raw_chart or {}).get("grapthData") or []
         if isinstance(p, (list, tuple)) and len(p) >= 2 and p[1] and (len(p) < 3 or p[2] == "NM")
+        and first_ts <= int(p[0]) <= cutoff
     ]
-    if len(nm_pts) < 2:
-        nm_pts = [
-            (int(p[0]), float(p[1]))
-            for p in pts_raw
-            if isinstance(p, (list, tuple)) and len(p) >= 2 and p[1]
-        ]
-    if len(nm_pts) < 2:
+    if len(nm_pts) < 2 or cutoff - nm_pts[-1][0] > 180_000:
         return None
-
-    first_ts, sess_open = nm_pts[0]
+    sess_open = nm_pts[0][1] if nm_pts[0][0] - first_ts <= 60_000 else None
     last_ts, curr_px = nm_pts[-1]
     prices = [p[1] for p in nm_pts]
     sess_high = max(prices)
     sess_low = min(prices)
 
     orb_cutoff = first_ts + 900_000
-    orb_prices = [p[1] for p in nm_pts if p[0] <= orb_cutoff]
-    orb_ready = (last_ts - first_ts) >= 900_000 and len(orb_prices) > 0
+    orb_prices = [p[1] for p in nm_pts if p[0] < orb_cutoff]
+    orb_ready = sess_open is not None and last_ts >= orb_cutoff and bool(orb_prices)
     orb_high = max(orb_prices) if orb_prices else sess_high
     orb_low = min(orb_prices) if orb_prices else sess_low
 
-    def _px_at_offset(ms_back: int) -> float:
+    def _px_at_offset(ms_back: int) -> float | None:
         target = last_ts - ms_back
         best_px = nm_pts[0][1]
         best_diff = float("inf")
@@ -363,10 +372,9 @@ def _extract_chart_metrics(raw_chart: dict | None) -> dict | None:
                 best_px = px
             elif ts > target:
                 break
-        return best_px
+        return best_px if best_diff <= 30_000 and target >= first_ts else None
 
-    d_spot_5m = curr_px - _px_at_offset(300_000)
-    d_spot_15m = curr_px - _px_at_offset(900_000)
+    ref5, ref15 = _px_at_offset(300_000), _px_at_offset(900_000)
 
     def _window_er(ms_back: int) -> tuple[float, float, int]:
         cutoff = last_ts - ms_back
@@ -375,7 +383,7 @@ def _extract_chart_metrics(raw_chart: dict | None) -> dict | None:
         for ts, px in nm_pts:
             if ts < cutoff:
                 continue
-            if last_bar_ts < 0 or (ts - last_bar_ts) >= 28_000:
+            if last_bar_ts < 0 or (ts - last_bar_ts) >= 30_000:
                 bars.append(px)
                 last_bar_ts = ts
         if not bars or bars[-1] != curr_px:
@@ -387,19 +395,20 @@ def _extract_chart_metrics(raw_chart: dict | None) -> dict | None:
         er = (net_move / path_len) if path_len > 0 else 1.0
         return er, path_len, len(bars)
 
-    er15, path15, cnt15 = _window_er(960_000)
+    er15, path15, cnt15 = _window_er(900_000)
     er5, path5, _ = _window_er(300_000)
     spot_scale = (curr_px / 25000.0) if curr_px > 0 else 1.0
     min_chop_path = 28.0 * spot_scale
     return {
-        "sessionOpen": round(sess_open, 2),
+        "timestamp": datetime.fromtimestamp(last_ts / 1000, timezone.utc).strftime("%d-%b-%Y %H:%M:%S"),
+        "sessionOpen": round(sess_open, 2) if sess_open is not None else None,
         "sessionHigh": round(sess_high, 2),
         "sessionLow": round(sess_low, 2),
         "orbReady": orb_ready,
         "orb15High": round(orb_high, 2),
         "orb15Low": round(orb_low, 2),
-        "dSpot5m": round(d_spot_5m, 2),
-        "dSpot15m": round(d_spot_15m, 2),
+        "dSpot5m": round(curr_px - ref5, 2) if ref5 is not None else None,
+        "dSpot15m": round(curr_px - ref15, 2) if ref15 is not None else None,
         "er15m": round(er15, 4),
         "path15m": round(path15, 2),
         "pts15m": cnt15,
@@ -444,7 +453,7 @@ def _extract_oi_spurts(
                     continue
                 if str(item.get("symbol") or "").upper() == symbol.upper():
                     item_exp = str(item.get("expiryDate") or "").strip().lower()
-                    if exp_filter and item_exp and item_exp != exp_filter:
+                    if exp_filter and item_exp != exp_filter:
                         continue
                     key = f"{_strike_key(item.get('strikePrice'))}_{side}"
                     sym_strikes[key] = {
@@ -931,7 +940,7 @@ def _solve_atm_iv(side: str, px: float, s: float, k: float, t: float, fallback: 
 
 def _is_nse_market_open_payload(st: dict | None, today_ist: date | None = None) -> tuple[bool, str]:
     states = (st or {}).get("marketState") or []
-    cm = next((m for m in states if "capital" in str(m.get("market", "")).lower()), states[0] if states else None)
+    cm = next((m for m in states if "capital" in str(m.get("market", "")).lower()), None)
     if not cm:
         return False, "Unknown"
     mstat = str(cm.get("marketStatus", "")).strip()
@@ -941,7 +950,7 @@ def _is_nse_market_open_payload(st: dict | None, today_ist: date | None = None) 
         return False, msg
     tdate = str(cm.get("tradeDate", "")).strip()
     m_dt = re.search(r"(\d{2}-[A-Za-z]{3}-\d{4})", tdate)
-    if m_dt and today_ist is not None and m_dt.group(1).lower() != today_ist.strftime("%d-%b-%Y").lower():
+    if today_ist is not None and (not m_dt or m_dt.group(1).lower() != today_ist.strftime("%d-%b-%Y").lower()):
         return False, f"Stale tradeDate {m_dt.group(1)} ({msg})"
     return True, msg
 
@@ -960,6 +969,7 @@ class NseCurlClient:
         self._smart_money_at = 0.0
         self._smart_money_ttl = 1200.0
         self._chart_cache: dict[str, tuple[float, dict]] = {}
+        self._asof_cache: dict[tuple, list] = {}
         self._inst_flow_cache: dict[str, tuple[float, dict]] = {}
         self._mktlots_cache: dict[str, dict[str, int]] = {}
         self._mktlots_at = 0.0
@@ -1058,7 +1068,8 @@ class NseCurlClient:
         today = now.date()
         if not force_refresh:
             with self._cache_lock:
-                if self._smart_money_cache and (time.time() - self._smart_money_at) < self._smart_money_ttl:
+                if (self._smart_money_cache and self._smart_money_cache.get("day") == today.isoformat()
+                        and 0 <= time.time() - self._smart_money_at < self._smart_money_ttl):
                     cached = dict(self._smart_money_cache)
                     cached["inBan"] = symbol.upper() in (cached.get("banList") or [])
                     return cached
@@ -1066,9 +1077,10 @@ class NseCurlClient:
                 if SMART_MONEY_CACHE_FILE.exists():
                     try:
                         disk = json.loads(SMART_MONEY_CACHE_FILE.read_text(encoding="utf-8"))
-                        if disk.get("v") == 3 and (time.time() - _num(disk.get("fetchedAtEpoch"), 0.0)) < 1200:
+                        if (disk.get("v") == 4 and disk.get("day") == today.isoformat()
+                                and 0 <= time.time() - _num(disk.get("fetchedAtEpoch"), 0.0) < 1200):
                             self._smart_money_cache = disk
-                            self._smart_money_at = time.time()
+                            self._smart_money_at = float(disk["fetchedAtEpoch"])
                             self._smart_money_ttl = 1200.0
                             out = dict(disk)
                             out["inBan"] = symbol.upper() in (out.get("banList") or [])
@@ -1077,7 +1089,7 @@ class NseCurlClient:
                         logger.debug("Cache unavailable (%s)", type(err).__name__)
 
         out: dict = {
-            "v": 3,
+            "v": 4, "day": today.isoformat(),
             "fetchedAtEpoch": time.time(),
             "fiiCashNet": 0.0,
             "diiCashNet": 0.0,
@@ -1133,8 +1145,8 @@ class NseCurlClient:
             except FEED_ERRORS as err:
                 logger.debug("Archive unavailable (%s)", type(err).__name__)
 
-        # During trading hours (< 16:00 IST), enforce today's active ban list first; after close check tomorrow then today
-        ban_offsets = (1, 0, -1) if now.hour >= 16 else (0, -1, 1)
+        # Never carry a previous or future ban list into the active trading day.
+        ban_offsets = (0,)
         for off in ban_offsets:
             d_cand = today + timedelta(days=off)
             if d_cand.weekday() >= 5:
@@ -1144,6 +1156,7 @@ class NseCurlClient:
                 ban_txt = self._fetch_archive_text(f"/archives/fo/sec_ban/fo_secban_{ds}.csv", timeout=10.0)
                 bans = _parse_secban_csv(ban_txt)
                 out["banList"] = bans
+                out["banDate"] = d_cand.isoformat()
                 ban_ok = True
                 break
             except FEED_ERRORS as err:
@@ -1180,10 +1193,14 @@ class NseCurlClient:
                     except (OSError, ValueError, TypeError, AttributeError) as err:
                         logger.debug("Cache unavailable (%s)", type(err).__name__)
 
-        out: dict = {"fetchedAtEpoch": time.time(), "asOf": "", "rvMap": {}, "mwplMap": {}, "nearBan": []}
+        items = []
+        out: dict = {"fetchedAtEpoch": time.time(), "asOf": "", "mwplAsOf": "", "rvMap": {}, "mwplMap": {}, "nearBan": []}
         try:
             dr = self.get_json("/api/daily-reports?key=FO", timeout=10.0, referer="https://www.nseindia.in/all-reports-derivatives")
-            items = (dr or {}).get("CurrentDay") or (dr or {}).get("PreviousDay") or []
+            # Today's partial list often has SPAN but no closing volatility or MWPL file.
+            items = [r for section in ("CurrentDay", "PreviousDay") for r in (dr or {}).get(section, [])
+                     if isinstance(r, dict) and r.get("filePath") and r.get("fileActlName")
+                     and str(r["filePath"]).startswith(tuple(h + "/" for h in ARCHIVE_HOSTS))]
             fv = next((x for x in items if isinstance(x, dict) and x.get("fileKey") == "FO-VOLATILITY"), None)
             if fv and fv.get("filePath") and fv.get("fileActlName"):
                 fv_url = f"{str(fv['filePath']).rstrip('/')}/{fv['fileActlName']}"
@@ -1191,6 +1208,9 @@ class NseCurlClient:
                 if r.status_code == 200:
                     out["rvMap"] = _parse_fovolt_csv(r.text)
                     out["asOf"] = str(fv.get("tradingDate") or "")
+        except FEED_ERRORS as err:
+            logger.debug("Volatility unavailable (%s)", type(err).__name__)
+        try:
             cb = next((x for x in items if isinstance(x, dict) and x.get("fileKey") == "FO-COMBINE-OI-EXCHANGE"), None)
             if cb and cb.get("filePath") and cb.get("fileActlName"):
                 cb_url = f"{str(cb['filePath']).rstrip('/')}/{cb['fileActlName']}"
@@ -1201,6 +1221,7 @@ class NseCurlClient:
                         if csv_nm:
                             mp = _parse_combineoi_csv(zf.read(csv_nm).decode("utf-8", errors="replace"))
                             out["mwplMap"] = mp
+                            out["mwplAsOf"] = str(cb.get("tradingDate") or "")
                             out["nearBan"] = [f"{s}:{p:.0f}%" for s, p in sorted(mp.items(), key=lambda kv: kv[1], reverse=True) if 80.0 <= p < 95.0][:6]
         except FEED_ERRORS as err:
             print(f"[WARN] daily-reports meta skipped: {err}")
@@ -1355,6 +1376,20 @@ class NseCurlClient:
             logger.debug("Optional data unavailable (%s)", type(err).__name__)
         return False, "Unknown"
 
+    def _asof(self, key: tuple, item: dict | None, asof: datetime, field: str = "timestamp") -> dict | None:
+        """Use only genuine observations no later than the chain, from this session."""
+        stamp = exchange_datetime((item or {}).get(field))
+        with self._cache_lock:
+            samples = self._asof_cache.setdefault(key, [])
+            if stamp and stamp.date() == asof.date():
+                samples[:] = [(t, v) for t, v in samples if t != stamp]
+                samples.append((stamp, item))
+            samples[:] = sorted(((t, v) for t, v in samples if t.date() == asof.date()
+                                 and abs((asof - t).total_seconds()) <= 180), key=lambda x: x[0])[-24:]
+            # Do not treat minute-only timestamps as known at second zero.
+            return next((v for t, v in reversed(samples)
+                         if t + timedelta(seconds=59 if v[field].count(":") == 1 else 0) <= asof), None)
+
     def fetch_bundle(
         self,
         symbol: str = "NIFTY",
@@ -1386,67 +1421,36 @@ class NseCurlClient:
                 referer="https://www.nseindia.in/market-data/live-equity-market",
             )
             constituents = _extract_constituents(raw_mw, idx_name)
-            if not constituents and idx_name != "NIFTY 50":
-                raw_mw_n50 = self.get_json(
-                    "/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol=NIFTY%2050",
-                    timeout=8.0,
-                    referer="https://www.nseindia.in/market-data/live-equity-market",
-                )
-                constituents = _extract_constituents(raw_mw_n50, "NIFTY 50")
         except FEED_ERRORS as err:
             print(f"[WARN] marketWatchApi skipped: {err}")
 
-        chart_metrics = None
-        try:
-            chart_idx = INDEX_NAME_MAP.get(sym, "") if asset_type.strip().lower().startswith("ind") else ""
-            if chart_idx and chart_idx != "NIFTY MIDCAP SELECT":
-                with self._cache_lock:
-                    cached_chart = self._chart_cache.get(chart_idx)
-                    if cached_chart and (time.time() - cached_chart[0]) < 90.0:
-                        chart_metrics = dict(cached_chart[1])
-                if chart_metrics is None:
-                    raw_chart = self.get_json(
-                        f"/api/chart-databyindex-dynamic?index={urllib.parse.quote(chart_idx)}",
-                        timeout=12.0,
-                        referer="https://www.nseindia.in/",
-                    )
-                    cm_parsed = _extract_chart_metrics(raw_chart)
-                    del raw_chart
-                    if cm_parsed:
-                        cm_parsed["fetchedAtMs"] = int(time.time() * 1000)
-                        with self._cache_lock:
-                            self._chart_cache[chart_idx] = (time.time(), cm_parsed)
-                        chart_metrics = dict(cm_parsed)
-        except FEED_ERRORS as err:
-            print(f"[WARN] chart-databyindex skipped: {err}")
-
-        vix_metrics = None
-        try:
+        # Keep the original points until the primary snapshot fixes the upper time bound.
+        chart_idx = INDEX_NAME_MAP.get(sym) if asset_type.lower().startswith("ind") else None
+        charts = {}
+        for name in (chart_idx, "INDIA VIX"):
+            if not name:
+                continue
             with self._cache_lock:
-                cached_vix = self._chart_cache.get("INDIA VIX")
-                if cached_vix and (time.time() - cached_vix[0]) < 90.0:
-                    vix_metrics = dict(cached_vix[1])
-            if vix_metrics is None:
-                raw_vix_ch = self.get_json(
-                    "/api/chart-databyindex-dynamic?index=INDIA%20VIX",
-                    timeout=8.0,
-                    referer="https://www.nseindia.in/",
-                )
-                vm = _extract_chart_metrics(raw_vix_ch)
-                del raw_vix_ch
-                if vm:
+                cached = self._chart_cache.get(name)
+            if cached and time.monotonic() - cached[0] < 60:
+                charts[name] = cached[1]
+                continue
+            try:
+                raw = self.get_json("/api/chart-databyindex-dynamic?index=" + urllib.parse.quote(name),
+                                    timeout=12.0, referer="https://www.nseindia.in/")
+                if raw.get("grapthData"):
+                    charts[name] = raw
                     with self._cache_lock:
-                        self._chart_cache["INDIA VIX"] = (time.time(), vm)
-                    vix_metrics = dict(vm)
-        except FEED_ERRORS as err:
-            print(f"[WARN] INDIA VIX chart skipped: {err}")
+                        self._chart_cache[name] = (time.monotonic(), raw)
+            except FEED_ERRORS as err:
+                logger.debug("Chart unavailable for %s (%s)", name, type(err).__name__)
 
         preopen_fo = self.load_preopen_fo()
         daily_meta = self.load_daily_meta()
         rv_pct = (daily_meta.get("rvMap") or {}).get(sym)
         mwpl_pct = (daily_meta.get("mwplMap") or {}).get(sym)
         mwpl_info = {
-            "asOf": str(daily_meta.get("asOf") or ""),
+            "asOf": str(daily_meta.get("mwplAsOf") or ""),
             "symbolPct": mwpl_pct,
             "nearBan": (daily_meta.get("nearBan") or [])[:5],
         } if (mwpl_pct is not None or daily_meta.get("nearBan")) else None
@@ -1525,7 +1529,6 @@ class NseCurlClient:
             print(f"[WARN] liveInstFlow skipped: {err}")
 
         scan_summaries = []
-        now_dt = now_ist()
         for scan_sym in scan_list:
             try:
                 ci = self.get_json(f"/api/option-chain-contract-info?symbol={urllib.parse.quote(scan_sym)}")
@@ -1541,11 +1544,17 @@ class NseCurlClient:
                     continue
                 pcr_oi = pe_tot / ce_tot
 
+                scan_ts = oc["records"]["timestamp"]
+                now_dt = exchange_datetime(scan_ts)
+                if not now_dt:
+                    continue
                 parts = str(ex).split("-")
                 if len(parts) != 3 or parts[1].lower() not in MONTH_MAP:
                     continue
                 m_num = MONTH_MAP[parts[1].lower()]
                 exp_dt = datetime(int(parts[2]), m_num, int(parts[0]), 15, 30, 0, tzinfo=IST)
+                if now_dt > exp_dt:
+                    continue
                 mins = max(5.0, (exp_dt - now_dt).total_seconds() / 60.0)
                 yrs = mins / (365.0 * 24.0 * 60.0)
 
@@ -1578,8 +1587,12 @@ class NseCurlClient:
                         pe_chg += float(row["PE"].get("changeinOpenInterest") or 0)
                         net_gex -= (float(row["PE"].get("openInterest") or 0) * lot_sz * gamma * s_eff * s_eff * 0.01) / 1e7
 
-                bias = "BULLISH (PE WRITERS)" if pe_chg > ce_chg * 1.15 else "BEARISH (CE WRITERS)" if ce_chg > pe_chg * 1.15 else "BALANCED"
-                scan_summaries.append({"symbol": scan_sym, "pcrOi": pcr_oi, "netGex": net_gex, "verdict": bias})
+                bias = "BALANCED"
+                if pe_chg > max(0, ce_chg * 1.15):
+                    bias = "PE OI BUILD"
+                elif ce_chg > max(0, pe_chg * 1.15):
+                    bias = "CE OI BUILD"
+                scan_summaries.append({"symbol": scan_sym, "timestamp": scan_ts, "expiry": ex, "pcrOi": pcr_oi, "netGex": net_gex, "verdict": bias})
             except FEED_ERRORS as err:
                 logger.debug("Optional data unavailable (%s)", type(err).__name__)
 
@@ -1626,14 +1639,50 @@ class NseCurlClient:
         f_rows = (raw_oc.get("filtered") or {}).get("data") or (raw_oc.get("records") or {}).get("data") or []
         if not f_rows or not (raw_oc.get("records") or {}).get("timestamp"):
             raise RuntimeError(f"Incomplete NSE option chain for {sym}")
-        trimmed_rows = f_rows
-        if len(f_rows) > 50 and spot > 0:
-            sorted_rows = sorted(f_rows, key=lambda r: float(r.get("strikePrice") or 0))
-            best_i = min(range(len(sorted_rows)), key=lambda i: abs(float(sorted_rows[i].get("strikePrice") or 0) - spot))
-            trimmed_rows = sorted_rows[max(0, best_i - 22) : min(len(sorted_rows), best_i + 23)]
+        asof = exchange_datetime(source_quote["timestamp"])
+        if not asof:
+            raise ValueError("Unknown option-chain timestamp")
+        # Keep the full expiry for max pain, walls, signed changes in OI and GEX.
+        # Only the visible ladder and detailed history are cropped by Apps Script.
+        target_strikes = {_strike_key(r["strikePrice"]) for r in f_rows}
+        if len(target_strikes) != len(f_rows):
+            raise ValueError("Duplicate NSE strikes")
+        for side in ("CE", "PE"):
+            totals = (raw_oc.get("filtered") or {}).get(side) or {}
+            for key, field in (("totOI", "openInterest"), ("totVol", "totalTradedVolume")):
+                if totals.get(key) is None or sum(int((r.get(side) or {}).get(field) or 0) for r in f_rows) != int(totals[key]):
+                    raise ValueError(f"NSE {side} {key} does not match the full chain")
 
-        target_strikes = {_strike_key(r.get("strikePrice")) for r in trimmed_rows if r.get("strikePrice") is not None}
-
+        chart_metrics = _extract_chart_metrics(charts.get(chart_idx), asof)
+        vix_metrics = _extract_chart_metrics(charts.get("INDIA VIX"), asof)
+        constituents = self._asof(("breadth", idx_name), constituents, asof)
+        oi_spurts = self._asof(("spurts", sym, expiry), oi_spurts, asof, "ts")
+        gift_nifty = self._asof(("gift",), gift_nifty, asof, "timestmp")
+        raw_indices = self._asof(("indices",), raw_indices, asof)
+        raw_greeks = self._asof(("greeks", sym, expiry), raw_greeks, asof)
+        if raw_greeks:
+            expiry_num = datetime.strptime(expiry, "%d-%b-%Y").replace(tzinfo=IST).strftime("%d-%m-%Y")
+            raw_greeks = dict(raw_greeks, data=[
+                r for r in raw_greeks.get("data", []) if all(
+                    not r.get(side) or (r[side].get("underlying") == sym
+                    and r[side].get("expiryDate") in (expiry, expiry_num)
+                    and r[side].get("strikePrice") == r.get("strikePrice")
+                    and r[side].get("optionType") in (side, None)) for side in ("CE", "PE"))
+            ])
+        if exchange_datetime((preopen_fo or {}).get("timestamp")):
+            if exchange_datetime(preopen_fo["timestamp"]).date() != asof.date():
+                preopen_fo = None
+        else:
+            preopen_fo = None
+        if futures:
+            eligible = [r for r in futures.get("data", []) if r.get("underlying") == sym
+                        and r.get("instrumentType") == "FUTIDX"
+                        and (parse_nse_holiday_date(r.get("expiryDate") or "") or date.min) >= asof.date()]
+            futures = dict(futures, data=eligible) if eligible else None
+        futures = self._asof(("futures", sym), futures, asof)
+        scans = {s["symbol"]: s for s in scan_summaries}
+        scan_summaries = [it for name in scan_list
+                          if (it := self._asof(("scan", name), scans.get(name), asof)) is not None]
         try:
             greek_lookup, greek_summary = _extract_option_greeks(raw_greeks, target_strikes)
         except FEED_ERRORS as err:
@@ -1649,13 +1698,14 @@ class NseCurlClient:
             "filtered": {
                 "CE": (raw_oc.get("filtered") or {}).get("CE"),
                 "PE": (raw_oc.get("filtered") or {}).get("PE"),
-                "data": trimmed_rows,
+                "data": f_rows,
             },
         }
 
         all_indices = None
         if raw_indices:
             all_indices = {
+                "timestamp": raw_indices.get("timestamp"),
                 "advances": raw_indices.get("advances"),
                 "declines": raw_indices.get("declines"),
                 "unchanged": raw_indices.get("unchanged"),
@@ -1673,17 +1723,19 @@ class NseCurlClient:
             "contractInfo": contract_info,
             "optionChain": option_chain,
             "sourceQuote": source_quote,
+            "fullChain": True,
             "allIndices": all_indices,
             "marketStatus": market_status,
             "futures": futures,
             "scanSummaries": scan_summaries,
             "greekLookup": greek_lookup,
-            "greekSummary": greek_summary,
+            "greekSummary": greek_summary if greek_lookup and greek_summary.get("ts") else None,
             "constituents": constituents,
             "chartMetrics": chart_metrics,
             "vixMetrics": vix_metrics,
             "preOpenFo": preopen_fo,
             "rvPct": rv_pct,
+            "rvAsOf": daily_meta.get("asOf") if rv_pct is not None else None,
             "mwpl": mwpl_info,
             "oiSpurts": oi_spurts,
             "giftNifty": gift_nifty,
@@ -1702,11 +1754,11 @@ def next_holiday_label(holidays: dict[date, str], today: date) -> str:
 
 def next_trading_open_dt(holidays: dict[date, str], from_dt: datetime) -> datetime:
     cand_date = from_dt.date()
-    if (from_dt.hour, from_dt.minute, from_dt.second) >= (15, 30, 31) or cand_date.weekday() >= 5 or cand_date in holidays:
+    if (from_dt.hour, from_dt.minute, from_dt.second) >= (15, 45, 31) or cand_date.weekday() >= 5 or cand_date in holidays:
         cand_date = cand_date + timedelta(days=1)
     while cand_date.weekday() >= 5 or cand_date in holidays:
         cand_date = cand_date + timedelta(days=1)
-    return datetime(cand_date.year, cand_date.month, cand_date.day, 9, 8, 0, tzinfo=IST)
+    return datetime(cand_date.year, cand_date.month, cand_date.day, 9, 15, 0, tzinfo=IST)
 
 
 def send_heartbeat(webapp_url: str, token: str, status_label: str, banner_title: str, message: str, next_holiday: str) -> bool:
@@ -1721,7 +1773,7 @@ def send_heartbeat(webapp_url: str, token: str, status_label: str, banner_title:
                 "bannerTitle": banner_title,
                 "message": message,
                 "nextHoliday": next_holiday,
-                "scheduleText": "09:15-15:30 IST (Auto Holiday)",
+                "scheduleText": "09:15-15:45 IST (expiring index 15:30)",
             },
             timeout=20,
         )
@@ -1783,7 +1835,7 @@ def serve_relay(nse: NseCurlClient, token: str, host: str, port: int):
                     bundle["ok"] = True
                     bundle["foHolidays"] = {d.isoformat(): desc for d, desc in holidays.items()}
                     bundle["nextHoliday"] = next_holiday_label(holidays, now_ist().date())
-                    bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
+                    bundle["scheduleText"] = "09:15-15:45 IST (expiring index 15:30)"
                     self._send_json(200, bundle)
                 except FEED_ERRORS as err:
                     print(f"[RELAY] Bundle failed ({type(err).__name__})")
@@ -1806,7 +1858,7 @@ def parse_until_ist(until_str: str, ref_dt: datetime | None = None) -> tuple[int
     cleaned = until_str.strip().lower()
     if cleaned == "auto":
         ref = ref_dt or now_ist()
-        return (12, 25) if (ref.hour, ref.minute) < (12, 5) else (15, 33)
+        return (12, 25) if (ref.hour, ref.minute) < (12, 5) else (15, 48)
     parts = cleaned.split(":")
     if len(parts) < 2:
         return None
@@ -1820,7 +1872,7 @@ def _is_strictly_outside_nse_window(now: datetime, holidays: dict[date, str]) ->
     is_weekend = today.weekday() >= 5
     is_holiday = today in holidays
     if not is_weekend and not is_holiday:
-        return hhmmss < (8, 40, 0) or hhmmss > (15, 33, 0)
+        return hhmmss < (8, 40, 0) or hhmmss > (15, 48, 0)
     return hhmmss < (9, 15, 0) or hhmmss > (20, 30, 0)
 
 
@@ -1866,7 +1918,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
         hhmmss = (now.hour, now.minute, now.second)
         is_weekend = today.weekday() >= 5
         holiday_desc = holidays.get(today)
-        in_regular_hours = (9, 15, 0) <= hhmmss <= (15, 30, 30)
+        in_regular_hours = (9, 15, 0) <= hhmmss <= (15, 45, 30)
         in_preopen_arm = not is_weekend and not holiday_desc and (8, 40, 0) <= hhmmss < (9, 15, 0)
 
         should_stream = args.force or args.once
@@ -1881,7 +1933,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
 
         eod_attempt = False
         if not should_stream:
-            if not is_weekend and not holiday_desc and (15, 30, 31) <= hhmmss <= (15, 33, 0) and eod_final_sent_day != today:
+            if not is_weekend and not holiday_desc and (15, 45, 31) <= hhmmss <= (15, 48, 0) and eod_final_sent_day != today:
                 print(f"[{now.strftime('%H:%M:%S')} IST] Capturing final EOD closing snapshot before auto-OFF...")
                 eod_attempt = True
                 should_stream = True
@@ -1899,7 +1951,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
                     status_lbl = "PRE-OPEN ARM"
                     banner = "⏱️ PRE-OPEN — ARMED FOR 09:15:00 IST"
                 else:
-                    state_key = f"CLOSED:{today}:{(hhmmss >= (15, 30, 31))}"
+                    state_key = f"CLOSED:{today}:{(hhmmss >= (15, 45, 31))}"
                     status_lbl = "SLEEPING (OFF)"
                     banner = "🌙 MARKET CLOSED — AUTO-OFF"
 
@@ -1942,7 +1994,7 @@ def run_push_loop(nse: NseCurlClient, cfg: dict, args):
             bundle["source"] = "CFFI-LIVE"
             bundle["foHolidays"] = {d.isoformat(): desc for d, desc in holidays.items()}
             bundle["nextHoliday"] = nex_hol
-            bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
+            bundle["scheduleText"] = "09:15-15:45 IST (expiring index 15:30)"
 
             if not push_snapshot(webapp_url, bundle, now_str):
                 raise RuntimeError("Snapshot was not applied")
@@ -1977,7 +2029,7 @@ def main():
     parser.add_argument("--host", default="0.0.0.0", help="Relay HTTP bind host (default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")), help="Relay HTTP port (default $PORT or 8080)")
     parser.add_argument("--proxy", default=os.environ.get("APEX_PROXY_URL", ""), help="Optional HTTP/SOCKS proxy URL")
-    parser.add_argument("--until-ist", default="", help="Stop cleanly at IST HH:MM or 'auto' (12:25 midday handoff / 15:33 EOD)")
+    parser.add_argument("--until-ist", default="", help="Stop cleanly at IST HH:MM or 'auto' (12:25 midday handoff / 15:48 EOD)")
     parser.add_argument("--max-minutes", type=int, default=0, help="Graceful runtime limit in minutes")
     parser.add_argument("--exit-when-closed", action="store_true", help="Send standby heartbeat and exit if market closed/holiday")
     parser.add_argument("--smoke-test", action="store_true", help="Verify NSE curl_cffi live fetch without posting to Google Sheets")

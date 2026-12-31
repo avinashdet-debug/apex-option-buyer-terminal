@@ -5,7 +5,7 @@ APEX Chrome Debugging -> Google Apps Script 30s Live Feeder
 - Connects to running Chrome via Chrome DevTools Protocol (DevToolsActivePort / --port).
 - Executes live NSE v3 API fetches inside your authenticated nseindia.in Chrome tab.
 - Automatically turns ON and OFF precisely using:
-    1. IST Market Clock (09:08 pre-open arm -> 09:15:00 ON -> 15:30:30 EOD + auto-OFF)
+    1. IST Market Clock (09:08 pre-open arm -> 09:15:00 ON -> 15:45:30 EOD + auto-OFF)
     2. Official NSE Trading Holiday Master (/api/holiday-master?type=trading -> FO segment)
     3. Live NSE /api/marketStatus verification (detects special sessions & unexpected halts)
 """
@@ -230,12 +230,12 @@ def next_holiday_label(holidays: dict[date, str], today: date) -> str:
 
 def next_trading_open_dt(holidays: dict[date, str], from_dt: datetime) -> datetime:
     cand_date = from_dt.date()
-    # If already past 15:30:30 today, start searching from tomorrow
-    if (from_dt.hour, from_dt.minute, from_dt.second) >= (15, 30, 31) or cand_date.weekday() >= 5 or cand_date in holidays:
+    # If already past 15:45:30 today, start searching from tomorrow
+    if (from_dt.hour, from_dt.minute, from_dt.second) >= (15, 45, 31) or cand_date.weekday() >= 5 or cand_date in holidays:
         cand_date = cand_date + timedelta(days=1)
     while cand_date.weekday() >= 5 or cand_date in holidays:
         cand_date = cand_date + timedelta(days=1)
-    return datetime(cand_date.year, cand_date.month, cand_date.day, 9, 8, 0, tzinfo=IST)
+    return datetime(cand_date.year, cand_date.month, cand_date.day, 9, 15, 0, tzinfo=IST)
 
 
 def check_live_market_status(cdp: CdpClient) -> tuple[bool, str]:
@@ -346,17 +346,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   const filteredRows = rawOc && rawOc.filtered && rawOc.filtered.data;
   const fRows = filteredRows && filteredRows.length ? filteredRows : (rawOc && rawOc.records && rawOc.records.data) || [];
   if (!fRows.length || !rawOc.records || !rawOc.records.timestamp) throw new Error('Incomplete NSE option chain');
-  let trimmedRows = fRows;
-  if (fRows.length > 50 && spot > 0) {{
-    const sorted = fRows.slice().sort((a, b) => Number(a.strikePrice) - Number(b.strikePrice));
-    let bestI = 0, bestD = Infinity;
-    sorted.forEach((r, idx) => {{
-      const d = Math.abs(Number(r.strikePrice) - spot);
-      if (d < bestD) {{ bestD = d; bestI = idx; }}
-    }});
-    trimmedRows = sorted.slice(Math.max(0, bestI - 22), Math.min(sorted.length, bestI + 23));
-  }}
-  const targetStrikes = new Set(trimmedRows.map((r) => String(Number(r.strikePrice))));
+  const targetStrikes = new Set(fRows.map((r) => String(Number(r.strikePrice))));
 
   // OptionGreekApi trimmed extraction
   const greekLookup = {{}};
@@ -448,25 +438,27 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
   }}
 
   // 1s Chart ORB & Chop Metrics helper (reused for spot index and INDIA VIX)
+  const quoteWall = Date.parse(rawOc.records.timestamp.replace(/-/g, ' ') + ' GMT');
+  const openWall = Math.floor(quoteWall / 86400000) * 86400000 + 33300000;
   const extractChartMetrics = (rawCh) => {{
     if (!rawCh || !Array.isArray(rawCh.grapthData)) return null;
-    const nm = rawCh.grapthData.filter((pt) => Array.isArray(pt) && pt.length >= 2 && pt[1] && (pt.length < 3 || pt[2] === 'NM')).map((pt) => [Number(pt[0]), Number(pt[1])]);
-    if (nm.length < 2) return null;
+    const nm = rawCh.grapthData.filter((pt) => Array.isArray(pt) && pt.length >= 2 && pt[1] && pt[0] >= openWall && pt[0] <= quoteWall && (pt.length < 3 || pt[2] === 'NM')).map((pt) => [Number(pt[0]), Number(pt[1])]);
+    if (nm.length < 2 || quoteWall - nm[nm.length - 1][0] > 180000) return null;
     const firstTs = nm[0][0], lastTs = nm[nm.length - 1][0], currPx = nm[nm.length - 1][1];
-    const orbPts = nm.filter((x) => x[0] <= firstTs + 900000).map((x) => x[1]);
+    const orbPts = nm.filter((x) => x[0] < openWall + 900000).map((x) => x[1]);
     const pxAt = (msBack) => {{
       const tgt = lastTs - msBack; let bPx = nm[0][1], bDf = Infinity;
       for (let i = 0; i < nm.length; i++) {{
         const d = Math.abs(nm[i][0] - tgt);
         if (d < bDf) {{ bDf = d; bPx = nm[i][1]; }} else if (nm[i][0] > tgt) break;
       }}
-      return bPx;
+      return bDf <= 30000 && tgt >= openWall ? bPx : null;
     }};
     const winEr = (msBack) => {{
       const cut = lastTs - msBack; const bars = []; let lt = -1;
       for (let i = 0; i < nm.length; i++) {{
         if (nm[i][0] < cut) continue;
-        if (lt < 0 || nm[i][0] - lt >= 28000) {{ bars.push(nm[i][1]); lt = nm[i][0]; }}
+        if (lt < 0 || nm[i][0] - lt >= 30000) {{ bars.push(nm[i][1]); lt = nm[i][0]; }}
       }}
       if (!bars.length || bars[bars.length - 1] !== currPx) bars.push(currPx);
       if (bars.length < 2) return [1, 0, bars.length];
@@ -474,15 +466,17 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       const net = Math.abs(bars[bars.length - 1] - bars[0]);
       return [pLen > 0 ? net / pLen : 1, pLen, bars.length];
     }};
-    const [er15, path15, cnt15] = winEr(960000);
+    const [er15, path15, cnt15] = winEr(900000);
+    const mark = new Date(lastTs), ref5 = pxAt(300000), ref15 = pxAt(900000);
     const minChopPath = 28 * (currPx > 0 ? currPx / 25000 : 1);
     return {{
-      sessionOpen: nm[0][1],
-      orbReady: (lastTs - firstTs) >= 900000 && orbPts.length > 0,
+      timestamp: mark.toUTCString().slice(5,16).replace(/ /g,'-') + ' ' + mark.toISOString().slice(11,19),
+      sessionOpen: firstTs - openWall <= 60000 ? nm[0][1] : null,
+      orbReady: firstTs - openWall <= 60000 && lastTs - openWall >= 900000 && orbPts.length > 0,
       orb15High: orbPts.length ? Math.max(...orbPts) : currPx,
       orb15Low: orbPts.length ? Math.min(...orbPts) : currPx,
-      dSpot5m: Number((currPx - pxAt(300000)).toFixed(2)),
-      dSpot15m: Number((currPx - pxAt(900000)).toFixed(2)),
+      dSpot5m: ref5 == null ? null : Number((currPx - ref5).toFixed(2)),
+      dSpot15m: ref15 == null ? null : Number((currPx - ref15).toFixed(2)),
       er15m: Number(er15.toFixed(4)),
       path15m: Number(path15.toFixed(2)),
       pts15m: cnt15,
@@ -702,12 +696,13 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     filtered: {{
       CE: rawOc && rawOc.filtered && rawOc.filtered.CE,
       PE: rawOc && rawOc.filtered && rawOc.filtered.PE,
-      data: trimmedRows,
+      data: fRows,
     }},
   }};
 
   const keepIdx = new Set(['NIFTY 50', 'NIFTY BANK', 'NIFTY FIN SERVICE', 'NIFTY FINANCIAL SERVICES', 'NIFTY MIDCAP SELECT', 'NIFTY NEXT 50', 'INDIA VIX']);
   const allIndices = rawIndices ? {{
+    timestamp: rawIndices.timestamp,
     advances: rawIndices.advances,
     declines: rawIndices.declines,
     unchanged: rawIndices.unchanged,
@@ -756,7 +751,9 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
       const months = {{ jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 }};
       if (expParts.length !== 3 || months[expParts[1].toLowerCase()] == null) continue;
       const expUtc = Date.UTC(Number(expParts[2]), months[expParts[1].toLowerCase()], Number(expParts[0]), 15, 30, 0) - 5.5 * 3600000;
-      const yrs = Math.max(5, (expUtc - Date.now()) / 60000) / (365 * 24 * 60);
+      const scanTime = Date.parse(oc.records.timestamp.replace(/-/g, ' ') + ' GMT+0530');
+      if (!Number.isFinite(scanTime) || scanTime > expUtc) continue;
+      const yrs = Math.max(5, (expUtc - scanTime) / 60000) / (365 * 24 * 60);
       const rowsS = (oc.filtered && oc.filtered.data) || [];
       let atmRow = {{}}, bestKDiff = Infinity;
       rowsS.forEach((r) => {{ const d = Math.abs(Number(r.strikePrice || 0) - sSpot); if (d < bestKDiff) {{ bestKDiff = d; atmRow = r; }} }});
@@ -785,7 +782,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
         }}
       }});
       const bias = peChg > ceChg * 1.15 ? 'BULLISH (PE WRITERS)' : ceChg > peChg * 1.15 ? 'BEARISH (CE WRITERS)' : 'BALANCED';
-      scanSummaries.push({{ symbol: sym, pcrOi: pcrOi, netGex: netGex, verdict: bias }});
+      scanSummaries.push({{ symbol: sym, timestamp: oc.records.timestamp, expiry: ex, pcrOi: pcrOi, netGex: netGex, verdict: bias }});
     }} catch (e) {{}}
   }}
 
@@ -795,6 +792,7 @@ def build_nse_fetch_js(symbol: str, asset_type: str, expiry_mode: str, scan_symb
     expiry: expiry,
     contractInfo: contractInfo,
     optionChain: optionChain,
+    fullChain: true,
     allIndices: allIndices,
     marketStatus: marketStatus,
     futures: futures,
@@ -826,7 +824,7 @@ def send_heartbeat(webapp_url: str, token: str, status_label: str, banner_title:
                 "bannerTitle": banner_title,
                 "message": message,
                 "nextHoliday": next_holiday,
-                "scheduleText": "09:15-15:30 IST (Auto Holiday)",
+                "scheduleText": "09:15-15:45 IST (expiring index 15:30)",
             },
             timeout=20,
         )
@@ -909,7 +907,7 @@ def main():
             hhmmss = (now.hour, now.minute, now.second)
             is_weekend = today.weekday() >= 5
             holiday_desc = holidays.get(today)
-            in_regular_hours = (9, 15, 0) <= hhmmss <= (15, 30, 30)
+            in_regular_hours = (9, 15, 0) <= hhmmss <= (15, 45, 30)
             in_preopen_arm = (9, 8, 0) <= hhmmss < (9, 15, 0)
 
             should_stream = args.force or args.once
@@ -925,8 +923,8 @@ def main():
 
             eod_attempt = False
             if not should_stream:
-                # Handle EOD final close snapshot once right after 15:30:30 IST
-                if not is_weekend and not holiday_desc and (15, 30, 31) <= hhmmss <= (15, 33, 0) and eod_final_sent_day != today:
+                # Handle EOD final close snapshot once right after 15:45:30 IST
+                if not is_weekend and not holiday_desc and (15, 45, 31) <= hhmmss <= (15, 48, 0) and eod_final_sent_day != today:
                     print(f"[{now.strftime('%H:%M:%S')} IST] Capturing final EOD closing snapshot before auto-OFF...")
                     eod_attempt = True
                     should_stream = True
@@ -945,7 +943,7 @@ def main():
                         status_lbl = "PRE-OPEN ARM"
                         banner = "⏱️ PRE-OPEN — ARMED FOR 09:15:00 IST"
                     else:
-                        state_key = f"CLOSED:{today}:{(hhmmss >= (15, 30, 31))}"
+                        state_key = f"CLOSED:{today}:{(hhmmss >= (15, 45, 31))}"
                         status_lbl = "SLEEPING (OFF)"
                         banner = "🌙 MARKET CLOSED — AUTO-OFF"
 
@@ -1000,7 +998,7 @@ def main():
                 bundle["source"] = "CHROME-CDP-30s"
                 bundle["foHolidays"] = {d.isoformat(): desc for d, desc in holidays.items()}
                 bundle["nextHoliday"] = nex_hol
-                bundle["scheduleText"] = "09:15-15:30 IST (Auto Holiday)"
+                bundle["scheduleText"] = "09:15-15:45 IST (expiring index 15:30)"
 
                 if not push_snapshot(webapp_url, bundle, now_str):
                     raise RuntimeError("Snapshot was not applied")

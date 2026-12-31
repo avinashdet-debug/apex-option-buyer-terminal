@@ -33,6 +33,29 @@ def check_source_quote(quote, row):
     if any(raw.get(k) != value for k, value in expected.items()):
         raise SystemExit("Original NSE response differs from the saved quote or tape.")
     tick = datetime.strptime(raw["timestamp"] + "+0530", "%d-%b-%Y %H:%M:%S%z")
+    audit = quote.get("inputAudit") or {}
+    stats = audit.get("totals", {})
+    keys = ("strikes", "ce", "pe", "ceChange", "peChange", "ceVol", "peVol")
+    if not all(isinstance(stats.get(k), int) for k in keys) or stats["strikes"] <= 0:
+        raise SystemExit("Missing verified expiry totals.")
+    if (row.get("callOi"), row.get("putOi"), row.get("netChange")) != (
+            stats["ce"], stats["pe"], stats["peChange"] - stats["ceChange"]):
+        raise SystemExit("Recorded open interest disagrees with the verified expiry.")
+    lags = {}
+    times = dict(audit["times"])
+    times.update({scan["symbol"]: scan["timestamp"] for scan in audit.get("scans", [])})
+    for key, stamp in times.items():
+        if not stamp:
+            lags[key] = None
+            continue
+        minute = stamp.count(":") == 1
+        dt = datetime.strptime(stamp + (":00" if minute else "") + "+0530", "%d-%b-%Y %H:%M:%S%z")
+        lag = int((tick - dt).total_seconds())
+        if dt.date() != tick.date() or not (59 if minute else 0) <= lag <= 180:
+            raise SystemExit(f"Out-of-bounds {key} clock.")
+        lags[key] = lag
+    print(f'{stats["strikes"]} strikes. Net OI change {stats["peChange"] - stats["ceChange"]}. '
+          f'Input lags in seconds {lags}', flush=True)
     exchange_ms = int(tick.timestamp()) * 1000
     age = raw["receivedMs"] - exchange_ms
     sync = quote["syncMs"] - exchange_ms

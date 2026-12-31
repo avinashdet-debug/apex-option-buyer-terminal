@@ -22,8 +22,40 @@ const recorded = {symbol: b.symbol, expiry: b.expiry, nseTimestamp: records.time
 const duplicate = gas.validateSnapshot_(b, input, received, recorded);
 assert.equal(duplicate.skipped, 'Duplicate NSE tick');
 const current = gas.validateSnapshot_(b, input, new Date());
-const market = gas.extractMarketStatus_(b.marketStatus, b.giftNifty, records.timestamp);
-if (gas.isMarketOpenStatus_(market.marketStatus)) assert.ok(current.ok, current.error);
+const futures = gas.asOfInput_(b.futures, records.timestamp);
+const market = gas.extractMarketStatus_(b.marketStatus, b.giftNifty, records.timestamp, futures);
+if (market.giftTime) {
+  assert.ok(gas.asOfInput_({timestamp:market.giftTime}, records.timestamp));
+}
+const stats = b.verifiedTotals;
+assert.equal(stats.strikes, new Set(filtered.data.map(r => Number(r.strikePrice))).size);
+for (const side of ['CE','PE']) {
+  const prefix = side.toLowerCase();
+  assert.equal(stats[prefix], Number(filtered[side].totOI));
+  assert.equal(stats[prefix + 'Vol'], Number(filtered[side].totVol));
+  const changes = filtered.data.reduce((total, r) => total + (r[side] ? Number(r[side].changeinOpenInterest) : 0), 0);
+  assert.equal(stats[prefix + 'Change'], changes);
+}
+const clocks = {};
+for (const key of ['futures','allIndices','constituents','chartMetrics','vixMetrics','greekSummary','oiSpurts','scanSummaries']) {
+  for (const item of (key === 'scanSummaries' ? b[key] : [b[key]])) {
+    const field = ['greekSummary','oiSpurts'].includes(key) ? 'ts' : 'timestamp';
+    if (!item || !Object.keys(item).length) continue;
+    if (key === 'greekSummary' && !item.ts) {
+      assert.equal(gas.asOfInput_(item, records.timestamp, field), null);
+      assert.equal(Object.keys(b.greekLookup).length, 0);
+      continue;
+    }
+    assert.ok(gas.asOfInput_(item, records.timestamp, field), key + ' out of bounds');
+    const ts = item[field];
+    const minute = ts.split(':').length === 2;
+    const gap = (tick - Date.parse(ts.replace(/-/g, ' ') + (minute ? ':00' : '') + ' GMT+0530')) / 1000;
+    assert.ok(gap >= (minute ? 59 : 0) && gap <= 180);
+    clocks[item.symbol || key] = gap;
+  }
+}
+console.log('Full expiry PE minus CE OI change', stats.peChange - stats.ceChange, 'input lags (s)', JSON.stringify(clocks));
+if (gas.isMarketOpenStatus_(market.marketStatus) && Date.now() - tick <= 180000) assert.ok(current.ok, current.error);
 if (Date.now() - tick > 180000) assert.equal(current.error, 'Stale or future NSE tick');
 
 const spot = Number(records.underlyingValue);
@@ -46,7 +78,13 @@ const years = gas.computeTimeToExpiry_(b.expiry, records.timestamp).years;
 const iv = gas.atmVolatilities_(atm.CE, atm.PE, forward, atm.strikePrice, years, 0);
 const lot = gas.resolveLotSize_(b.symbol, input.lotSizeOverride, b.lotSize);
 assert.ok(years > 0 && forward > 0 && iv.ce > 0 && iv.pe > 0 && lot > 0);
-assert.equal(gas.extractFutures_(b.futures, spot, lot).lotSize, lot);
+const near = gas.extractFutures_(futures, spot, lot, b.symbol, records.timestamp);
+assert.equal(near.lotSize, lot);
+if (futures) {
+  assert.ok(near.ltp > 0);
+  assert.equal(near.ltp, Number([...futures.data].sort((a,b) => Date.parse(a.expiryDate) - Date.parse(b.expiryDate))[0].lastPrice));
+  if (futures.marketStatus?.marketOpenOrClose === 'Open') assert.equal(market.marketStatus, 'OPEN');
+}
 let unavailable = 0;
 const ladder = filtered.data.map(row => {
   const leg = side => {
@@ -65,6 +103,12 @@ const ladder = filtered.data.map(row => {
   const ce = leg('CE'), pe = leg('PE');
   assert.ok(Number.isFinite(ce.gexCr) && Number.isFinite(pe.gexCr));
   assert.ok(ce.delta >= 0 && pe.delta <= 0);
+  for (const [leg,raw] of [[ce,row.CE],[pe,row.PE]]) {
+    if (!raw) continue;
+    assert.equal(leg.chgOi, Number(raw.changeinOpenInterest));
+    assert.equal(leg.oi, Number(raw.openInterest));
+    assert.equal(leg.vol, Number(raw.totalTradedVolume));
+  }
   return {strike: row.strikePrice, gex: ce.gexCr + pe.gexCr};
 });
 const levels = ladder.slice(Math.max(0, atmIndex - 10), atmIndex + 11);

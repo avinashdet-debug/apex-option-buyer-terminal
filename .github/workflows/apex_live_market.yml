@@ -68,7 +68,7 @@ jobs:
           APEX_PROXY_URL: ${{ secrets.APEX_PROXY_URL }}
         run: python -u apex_curl_cffi_feeder.py --once --force
 
-      - name: Run Auto-Session Live Stream (08:40-12:25 midday handoff / 12:05-15:33 EOD Auto-OFF)
+      - name: Run Auto-Session Live Stream (08:40-12:25 midday handoff / 12:05-15:48 EOD Auto-OFF)
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'stream_market_hours')
         env:
           APEX_WEBAPP_URL: ${{ secrets.APEX_WEBAPP_URL }}

@@ -43,8 +43,12 @@ for (const current of observations) {
   const pair = prev.strikes[current.atmStrike];
   if (pair?.ce.ltp > 0 && pair?.pe.ltp > 0) {
     const old = pair.ce.ltp + pair.pe.ltp;
-    assert.equal(gas.sameStrikeChange_(current.atmStrike,current.atmStraddle,prev),
-      Number((current.atmStraddle-old).toFixed(2)));
+    const expected = Number((current.atmStraddle-old).toFixed(2));
+    assert.equal(gas.sameStrikeChange_(current.atmStrike,current.atmStraddle,prev), expected);
+    const pairs = Object.fromEntries(Object.entries(prev.strikes)
+      .map(([strike, item]) => [strike, gas.premiumSum_(item.ce.ltp,item.pe.ltp)]));
+    assert.equal(gas.sameStrikeChange_(current.atmStrike,current.atmStraddle,
+      {atmStrike:prev.atmStrike, atmStraddle:prev.atmStraddle, pairs}), expected);
   } else {
     assert.equal(gas.sameStrikeChange_(current.atmStrike,current.atmStraddle,prev),null);
   }

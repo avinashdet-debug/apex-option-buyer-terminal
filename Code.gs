@@ -51,7 +51,7 @@ const CACHE_KEY_HISTORY = 'APEX_SNAP_HISTORY_V1';
 // Allow a full session at the minimum 10 s interval, including the closing tick.
 const MAX_TAPE_ROWS = 2400;
 const CHAIN_WINDOW_HALF = 20; // ATM +- 20 strikes => 41 rows max
-const BUILD_ID = '2026.12.31-r3';
+const BUILD_ID = '2026.12.31-r4';
 const TERMINAL_COL_WIDTHS = [161, 107, 79, 75, 92, 90, 78, 122, 88, 94, 97, 101, 81, 138];
 const PAPER_TITLE = 'APEX   /   PAPER JOURNAL     •     Entry at ask, exit at bid     •     Trailing, reversal, time and loss limits     •     Before costs';
 const PERF_TITLE = 'APEX   /   PAPER PERFORMANCE';
@@ -235,6 +235,7 @@ function getAdaptiveParams_(props) {
     const raw = props && props.getProperty(PROP_KEYS.ADAPTIVE_PARAMS);
     if (!raw) return defaults;
     const p = JSON.parse(raw);
+    if (p.since !== '2026-12-30') return defaults;
     return {
       scoreBoost: clamp_(Math.round(Number(p.scoreBoost) || 0), 0, 4),
       deltaCap: clamp_(Number(p.deltaCap) || 0.68, 0.62, 0.70),
@@ -352,7 +353,7 @@ function archiveAndLearnDaySession_(ss, props) {
   // Recompute rolling 5-day bounded self-calibration parameters
   if (props) {
     const allRows = learnSh.getLastRow() >= 3 ? learnSh.getRange(3, 1, learnSh.getLastRow() - 2, 14).getValues() : [];
-    const recent = allRows.slice(-5);
+    const recent = allRows.filter(r => sessionDate_(r[0]) >= '2026-12-30').slice(-5);
     let rTrades = 0, rWins = 0, rLossDays = 0, rNetPnl = 0;
     recent.forEach((rr) => {
       rTrades += Number(rr[8]) || 0;
@@ -368,7 +369,7 @@ function archiveAndLearnDaySession_(ss, props) {
     props.setProperty(PROP_KEYS.ADAPTIVE_PARAMS, JSON.stringify({
       scoreBoost: scoreBoost,
       deltaCap: deltaCap,
-      sessions: allRows.length,
+      sessions: recent.length, since:'2026-12-30',
       trailingWrPct: trailWr,
       trailingNetPnl: Math.round(rNetPnl),
       note: 'Trail ' + recent.length + 'd WR=' + trailWr + '% Net=Rs ' + Math.round(rNetPnl) + ' -> Boost+' + scoreBoost + ', dCap=' + deltaCap,
@@ -670,7 +671,7 @@ function buildConfigSheet_(sh, token, webAppUrl) {
     ['Web App URL', webAppUrl || '(Deploy Web App -> copy URL here)', 'Published Apps Script Web App /exec URL'],
     ['NSE Cookie Header (Optional)', '', 'Optional fallback cookie string for direct UrlFetchApp mode'],
     ['Available Expiries (Live)', '--', 'Auto-populated from NSE contract-info'],
-    ['Auto Market Schedule', '09:15-15:30 IST (Auto Holiday)', 'Managed automatically by curl_cffi / Cloud Trigger using NSE Holiday Master'],
+    ['Auto Market Schedule', '09:15-15:45 IST (expiring index 15:30)', 'Managed automatically by curl_cffi / Cloud Trigger using NSE Holiday Master'],
     ['Next NSE FO Holiday', '--', 'Auto-synced from /api/holiday-master?type=trading'],
     ['Cloud Relay URL (curl_cffi)', '', 'Optional zero-laptop https://.../bundle URL from apex_curl_cffi_feeder.py --server'],
   ];
@@ -1369,7 +1370,7 @@ function rebuildTerminalCharts_(sh, radarSh, perf) {
 function sessionDate_(value) {
   if (value instanceof Date && !isNaN(value.getTime())) return Utilities.formatDate(value, 'Asia/Kolkata', 'yyyy-MM-dd');
   let str = String(value || '').trim().replace(/^'/, '');
-  const english = str.match(/^([A-Za-z]{3})[A-Za-z]*\s+(\d{1,2}),?\s+(\d{4})$/);
+  const english = str.match(/^([A-Za-z]{3})[A-Za-z]*\s+(\d{1,2})(?:,\s*|\s+)(\d{4})$/);
   if (english) str = english[2] + '-' + english[1] + '-' + english[3];
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
   const mon = str.match(/^(\d{1,2})-([A-Za-z]{3}|\d{2})-(\d{4})(?:\s|$)/);
@@ -1544,7 +1545,7 @@ function layoutStatus_(ss) {
   const tail = count && tape.getRange('X2').getValue() === TICK_HEADERS[0]
     ? tape.getRange(tape.getLastRow()-count+1,1,count,25).getValues().map(r=>({
         cycle:r[0], time:tickClock_(r[2]), symbol:r[3], spot:r[4], strike:r[8], atm:r[9],
-        ce:r[17],pe:r[18],spotDelta:r[19],atmDelta:r[20],gap:r[23],age:r[24]
+        callOi:r[10],putOi:r[11],netChange:r[12],ce:r[17],pe:r[18],spotDelta:r[19],atmDelta:r[20],gap:r[23],age:r[24]
       })) : [];
   const charts = terminal.getCharts().map(c => ({
     title: c.getOptions().get('title'),
@@ -1560,7 +1561,7 @@ function layoutStatus_(ss) {
     alignment:{tail, quote:{cycle:state.cycle, nse:state.nseTimestamp, sync:state.istNowStr,
       strike:state.atmStrike, call:state.atmCallLtp, put:state.atmPutLtp, atm:state.atmStraddle,
       delta:state.dAtmTick, gap:state.tickSeconds, age:state.ageAtSync, revision:state.revision,
-      symbol:state.symbol, expiry:state.expiry, syncMs:state.syncMs, source:state.source, sourceQuote:state.sourceQuote},
+      symbol:state.symbol, expiry:state.expiry, syncMs:state.syncMs, source:state.source, sourceQuote:state.sourceQuote, inputAudit:state.inputAudit},
       spot:terminal.getRange('B6').getDisplayValue(), atm:terminal.getRange('D8').getDisplayValue(),
       sync:terminal.getRange('L2').getDisplayValue(), tapeHeaders:tape.getRange('T2:Z2').getDisplayValues()[0]},
     performance: { days:report.daily.length, trades:report.count, wins:report.wins, pnl:report.pnl, drawdown:report.drawdown, share:report.share },
@@ -1874,7 +1875,6 @@ function handleStatusHeartbeat_(body) {
   const istNowStr = formatIstTime_(new Date());
   if (term) {
     term.getRange('B2').setValue(String(body.statusLabel || 'SLEEPING')).setFontColor('#fbbf24');
-    term.getRange('J2').setValue(istNowStr);
     term.getRange('M2:N2').setValues([['FEED MODE',String(body.source || 'AUTO-SCHEDULER')]]);
     term.getRange('A3:E3').setValue(String(body.bannerTitle || '🌙 MARKET CLOSED / AUTO-STANDBY')).setBackground('#1e293b').setFontColor('#fde047');
     term.getRange('F3:N3').setValue(String(body.message || 'Auto-resumes at next NSE session open.'));
@@ -1896,7 +1896,8 @@ function handleStatusHeartbeat_(body) {
     parsedLast.verdict = String(body.bannerTitle || '🌙 MARKET CLOSED — AUTO-OFF');
     parsedLast.verdictReason = String(body.message || 'Auto-resumes at next NSE session open.');
     parsedLast.verdictTone = 'neutral';
-    parsedLast.istNowStr = istNowStr;
+    parsedLast.heartbeatAt = istNowStr;
+    if (!parsedLast.nseTimestamp) parsedLast.istNowStr = istNowStr;
     parsedLast.source = String(body.source || 'AUTO-SCHEDULER');
     props.setProperty(PROP_KEYS.LAST_STATE, JSON.stringify(parsedLast));
   } catch (stErr) {}
@@ -1963,13 +1964,13 @@ function evaluateCloudScheduleIst_(nowDate) {
   if (isWeekend) {
     return { open: false, eodWindow: false, ghWakeWindow: false, middayHandoff: false, stateKey: 'WKND:' + ymd, statusLabel: 'WEEKEND OFF', bannerTitle: '🌙 WEEKEND — AUTO STANDBY', message: 'Cloud trigger sleeping cleanly over weekend.', nextHoliday: nextHoliday };
   }
-  if (hhmmss >= 91500 && hhmmss <= 153030) {
+  if (hhmmss >= 91500 && hhmmss <= 154530) {
     return { open: true, eodWindow: false, ghWakeWindow: ghWakeWindow, middayHandoff: middayHandoff, stateKey: 'LIVE', ymd: ymd, nextHoliday: nextHoliday };
   }
-  if (hhmmss > 153030 && hhmmss <= 153230) {
+  if (hhmmss > 154530 && hhmmss <= 154730) {
     return { open: true, eodWindow: true, ghWakeWindow: false, middayHandoff: false, stateKey: 'EOD:' + ymd, ymd: ymd, nextHoliday: nextHoliday };
   }
-  return { open: false, ymd: ymd, eodWindow: false, ghWakeWindow: ghWakeWindow, middayHandoff: false, stateKey: 'CLOSED:' + ymd + ':' + (hhmmss > 153030), statusLabel: 'SLEEPING (OFF)', bannerTitle: '🌙 MARKET CLOSED — AUTO-OFF', message: 'Auto-resumes 09:15 IST next trading day. Next NSE Holiday: ' + nextHoliday, nextHoliday: nextHoliday };
+  return { open: false, ymd: ymd, eodWindow: false, ghWakeWindow: ghWakeWindow, middayHandoff: false, stateKey: 'CLOSED:' + ymd + ':' + (hhmmss > 154530), statusLabel: 'SLEEPING (OFF)', bannerTitle: '🌙 MARKET CLOSED — AUTO-OFF', message: 'Auto-resumes 09:15 IST next trading day. Next NSE Holiday: ' + nextHoliday, nextHoliday: nextHoliday };
 }
 
 function maybeWakeGitHubStream_(props, queueHandoff) {
@@ -2069,7 +2070,7 @@ function runDirectGasRefresh(forceRun) {
             bannerTitle: '⏱️ PRE-OPEN — AUTO-WAKING CLOUD FEEDER',
             message: 'GitHub Actions cloud feeder armed for 09:15:00 IST. Next NSE Holiday: ' + sched.nextHoliday,
             nextHoliday: sched.nextHoliday,
-            scheduleText: '09:15-15:30 IST (Cloud Auto Holiday)',
+            scheduleText: '09:15-15:45 IST (expiring index 15:30)',
           });
           props.deleteProperty('APEX_CLOUD_OFF_KEY');
           return { ok: true, ghWake: wake };
@@ -2089,7 +2090,7 @@ function runDirectGasRefresh(forceRun) {
           bannerTitle: sched.bannerTitle,
           message: sched.message,
           nextHoliday: sched.nextHoliday,
-          scheduleText: '09:15-15:30 IST (Cloud Auto Holiday)',
+          scheduleText: '09:15-15:45 IST (expiring index 15:30)',
         });
         props.setProperty('APEX_CLOUD_OFF_KEY', sched.stateKey);
       }
@@ -2278,7 +2279,7 @@ function enableBackgroundTrigger(silent) {
   if (!silent) {
     try {
       SpreadsheetApp.getUi().alert(
-        '1-Minute Cloud Auto-Trigger Enabled.\n\nRuns completely in Google Cloud (laptop OFF) with auto-ON at 09:05 IST (GitHub Auto-Wake), auto-OFF at 15:30 IST, and NSE Holiday skipping.\nSet Cloud Relay URL in CONFIG!B21 or Cloud Auto-Wake PAT for zero-block cloud automation.'
+        '1-Minute Cloud Auto-Trigger Enabled.\n\nRuns completely in Google Cloud (laptop OFF) with auto-ON at 09:05 IST (GitHub Auto-Wake), auto-OFF at 15:45 IST, and NSE Holiday skipping.\nSet Cloud Relay URL in CONFIG!B21 or Cloud Auto-Wake PAT for zero-block cloud automation.'
       );
     } catch (e) {}
   }
@@ -2342,6 +2343,47 @@ function matchSourceQuote_(payload, rows, records) {
     ageMs, spot, strike, call, put, total};
 }
 
+// Daily reports follow their own publication dates. Intraday inputs must be
+// observed in this session, at or before the primary chain, and within 3 minutes.
+function asOfInput_(input, quote, field) {
+  if (!input) return null;
+  const raw = String(input[field || 'timestamp'] || '');
+  const ts = parseNseTimestamp_(/ \d{2}:\d{2}$/.test(raw) ? raw + ':00' : raw);
+  const tick = parseNseTimestamp_(quote);
+  // A minute stamp can describe any second of that minute.
+  const upper = ts + (/ \d{2}:\d{2}$/.test(raw) ? 59000 : 0);
+  return ts && tick && sessionDate_(raw) === sessionDate_(quote) && upper <= tick && tick - ts <= 180000 ? input : null;
+}
+
+function expiryTotals_(rows, filtered) {
+  const strikes = new Set();
+  const stats = {strikes:rows.length, ce:0, pe:0, ceChange:0, peChange:0, ceVol:0, peVol:0};
+  for (const row of rows) {
+    const k = Number(row.strikePrice);
+    if (!Number.isFinite(k) || strikes.has(k) || (!row.CE && !row.PE)) return null;
+    strikes.add(k);
+    for (const side of ['CE','PE']) {
+      const leg = row[side];
+      if (!leg) continue;
+      if (leg.strikePrice != null && Number(leg.strikePrice) !== k) return null;
+      const prefix = side.toLowerCase();
+      const raw = [leg.openInterest,leg.changeinOpenInterest,leg.totalTradedVolume];
+      if (raw.some(x => x == null || x === '')) return null;
+      const values = raw.map(Number);
+      if (!values.every(Number.isFinite) || values[0] < 0 || values[2] < 0) return null;
+      stats[prefix] += values[0];
+      stats[prefix+'Change'] += values[1];
+      stats[prefix+'Vol'] += values[2];
+    }
+  }
+  for (const side of ['CE','PE']) {
+    const sums = filtered && filtered[side];
+    if (!sums || sums.totOI == null || sums.totVol == null || Number(sums.totOI) !== stats[side.toLowerCase()] ||
+        Number(sums.totVol) !== stats[side.toLowerCase()+'Vol']) return null;
+  }
+  return stats;
+}
+
 function validateSnapshot_(payload, cfg, now, prev, eodWindow) {
   const oc = payload.optionChain || {};
   const records = oc.records || {};
@@ -2363,6 +2405,11 @@ function validateSnapshot_(payload, cfg, now, prev, eodWindow) {
     return { ok: false, error: 'Incomplete option chain, expiry or NSE timestamp' };
   }
   const istDay = (ms) => Math.floor((ms + 19800000) / 86400000);
+  const wallMs = (tickMs + 19800000) % 86400000;
+  const indexExpiry = /^ind/i.test(cfg.assetType || payload.assetType || '') && istDay(tickMs) === istDay(expiryMs);
+  if (wallMs < 33300000 || wallMs > (indexExpiry ? 55800000 : 56700000)) {
+    return { ok:true, skipped:'Outside NSE contract trading hours' };
+  }
   const age = now.getTime() - tickMs;
   if (istDay(tickMs) !== istDay(now.getTime()) || istDay(expiryMs) < istDay(tickMs) ||
       age < 0 || age > (eodWindow ? 300000 : 180000)) {
@@ -2377,6 +2424,9 @@ function validateSnapshot_(payload, cfg, now, prev, eodWindow) {
   if (!resolveLotSize_(symbol, cfg.lotSizeOverride, payload.lotSize)) {
     return { ok: false, error: 'Missing contract lot size. Check NSE lot data or set Lot Size Override.' };
   }
+  const totals = expiryTotals_(rows, oc.filtered);
+  if (!totals) return { ok:false, error:'Incomplete NSE expiry totals or inconsistent strikes' };
+  payload.verifiedTotals = totals;
   if (payload.sourceQuote || payload.source === 'CFFI-LIVE') {
     const checked = matchSourceQuote_(payload, rows, records);
     if (!checked || checked.receivedMs > now.getTime() + 2000) {
@@ -2427,24 +2477,38 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const nseTimestamp = String(records.timestamp);
 
   const lotSize = resolveLotSize_(symbol, cfg.lotSizeOverride, payload.lotSize);
-  const futObj = extractFutures_(payload.futures, spot, lotSize);
+  const fdata = asOfInput_(payload.futures, nseTimestamp);
+  const futObj = extractFutures_(fdata, spot, lotSize, symbol, nseTimestamp);
 
   // India VIX & Constituent/Market Breadth
-  const indicesInfo = extractIndicesInfo_(payload.allIndices, payload.constituents);
+  const indices = asOfInput_(payload.allIndices, nseTimestamp);
+  const members = asOfInput_(payload.constituents, nseTimestamp);
+  const indicesInfo = extractIndicesInfo_(indices, members);
 
   // Market status & GIFT Nifty
-  const mktInfo = extractMarketStatus_(payload.marketStatus, payload.giftNifty, nseTimestamp);
+  const mktInfo = extractMarketStatus_(payload.marketStatus, payload.giftNifty, nseTimestamp, fdata);
 
   // Deep NSE v14+v28 telemetry (Exchange IV-VWAP/Vanna/Charm/Volga/Zomma, 1s Chart ORB/ER, VIX 5m, PreOpen F&O, RV%/MWPL%, OI Spurts, Smart Money)
-  const greekLookup = payload.greekLookup || {};
-  const greekSummary = payload.greekSummary || null;
-  const chartMetrics = payload.chartMetrics || null;
-  const vixMetrics = payload.vixMetrics || null;
-  const preOpenFo = payload.preOpenFo || null;
-  const rvPct = payload.rvPct != null ? Number(payload.rvPct) : null;
-  const mwpl = payload.mwpl && typeof payload.mwpl === 'object' ? payload.mwpl : null;
-  const oiSpurts = payload.oiSpurts || null;
+  const greekSummary = asOfInput_(payload.greekSummary, nseTimestamp, 'ts');
+  const greekLookup = greekSummary ? payload.greekLookup || {} : {};
+  const chartMetrics = asOfInput_(payload.chartMetrics, nseTimestamp);
+  const vixMetrics = asOfInput_(payload.vixMetrics, nseTimestamp);
+  const preOpenFo = payload.preOpenFo && sessionDate_(payload.preOpenFo.timestamp) === todayIst ? payload.preOpenFo : null;
+  const rvDay = sessionDate_(payload.rvAsOf);
+  const rvPct = rvDay && rvDay <= todayIst && payload.rvPct > 0 ? Number(payload.rvPct) : null;
+  const mwpl = payload.mwpl && sessionDate_(payload.mwpl.asOf) && sessionDate_(payload.mwpl.asOf) <= todayIst ? payload.mwpl : null;
+  const oiSpurts = asOfInput_(payload.oiSpurts, nseTimestamp, 'ts');
   const smartMoney = extractSmartMoney_(payload.smartMoney);
+  if (sessionDate_(payload.smartMoney && payload.smartMoney.banDate) !== todayIst) {
+    smartMoney.inBan = false;
+    smartMoney.banList = [];
+  }
+  const scans = (payload.scanSummaries || []).filter(s => asOfInput_(s, nseTimestamp));
+  const inputAudit = {totals:payload.verifiedTotals, rvDay, mwplDay:mwpl ? mwpl.asOf : null,
+    times:{gift:mktInfo.giftTime || null, futures:fdata && fdata.timestamp, breadth:members && members.timestamp, indices:indices && indices.timestamp,
+      greeks:greekSummary && greekSummary.ts, spurts:oiSpurts && oiSpurts.ts,
+      chart:chartMetrics && chartMetrics.timestamp, vix:vixMetrics && vixMetrics.timestamp},
+    scans:scans.map(s => ({symbol:s.symbol, expiry:s.expiry, timestamp:s.timestamp}))};
   const liveInstFlow = payload.liveInstFlow && typeof payload.liveInstFlow === 'object' ? payload.liveInstFlow : null;
   const blockStatus = classifyBlocks_(liveInstFlow, nseTimestamp);
 
@@ -2520,7 +2584,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     if (K >= spot * 0.96 && ce.chgOi > callChgWall.chgOi) callChgWall = { strike: K, chgOi: ce.chgOi };
     if (K <= spot * 1.04 && pe.chgOi > putChgWall.chgOi) putChgWall = { strike: K, chgOi: pe.chgOi };
 
-    const straddleLtp = ce.ltp + pe.ltp;
+    const straddleLtp = premiumSum_(ce.ltp, pe.ltp);
     const strikePcr = ce.oi > 0 ? pe.oi / ce.oi : 0;
 
     return {
@@ -2537,10 +2601,10 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const maxPain = computeMaxPain_(enriched);
   const gammaFlip = computeGammaFlip_(enriched, spot);
 
-  // PCR metrics (clamp PCR ChgOI when CE ChgOI hovers near zero)
+  // PCR for the entire selected expiry
   const pcrOi = totalCeOi > 0 ? totalPeOi / totalCeOi : 0;
-  const rawPcrChg = Math.abs(totalCeChgOi) >= 1000 ? totalPeChgOi / Math.abs(totalCeChgOi) : 0;
-  const pcrChgOi = clamp_(rawPcrChg, -9.99, 9.99);
+  // A ratio of additions is undefined when calls unwind or the call denominator is too small.
+  const pcrChgOi = totalCeChgOi >= 1000 && totalPeChgOi >= 0 ? totalPeChgOi / totalCeChgOi : null;
 
   // ATM implied move (1-SD straddle approximation)
   const impliedMovePts = atmStraddle * 0.85;
@@ -2556,7 +2620,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const wallPrev = wallPrevRaw ? JSON.parse(wallPrevRaw) : null;
   let wallAlert = '';
   let wallShiftBias = 0;
-  if (wallPrev && wallPrev.symbol === symbol && wallPrev.expiry === expiry) {
+  if (wallPrev && wallPrev.fullChain && wallPrev.symbol === symbol && wallPrev.expiry === expiry) {
     if (putWall.strike > wallPrev.putWall) {
       wallAlert += 'PUT WALL ↑' + wallPrev.putWall + '→' + putWall.strike + ' ';
       wallShiftBias += 8;
@@ -2572,13 +2636,14 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
       wallShiftBias -= 6;
     }
   }
-  props.setProperty(PROP_KEYS.LAST_WALLS, JSON.stringify({ symbol, expiry, callWall: callWall.strike, putWall: putWall.strike }));
+  props.setProperty(PROP_KEYS.LAST_WALLS, JSON.stringify({ symbol, expiry, fullChain:true, callWall: callWall.strike, putWall: putWall.strike }));
 
   const avgAtmIv = 0.5 * ((Number(fallbackCeIv) || 0) + (Number(fallbackPeIv) || 0));
 
-  // Distinct-tick + 5m + 15m aggregate deltas (skip pre-open stale Fut=0 & Straddle=0 chain)
+  // Distinct-tick + 5m + 15m aggregate deltas from verified chains
   const hasMappedFut = Boolean(FUT_INDEX_MAP[symbol]);
-  const isValidLiveChain = spot > 0 && atmStraddle > 0 && avgAtmIv > 0 && (!hasMappedFut || futObj.ltp > 0);
+  const isValidLiveChain = spot > 0 && atmStraddle > 0 && avgAtmIv > 0;
+  const missingFuture = hasMappedFut && !(futObj.ltp > 0);
   const isFreshNseTick = isValidLiveChain && (!prevSnap || tickMs > prevSnap.tsMs);
   let dayOpenSpot = chartMetrics && chartMetrics.sessionOpen > 0 ? Number(chartMetrics.sessionOpen) : 0;
   if (!dayOpenSpot) {
@@ -2623,9 +2688,9 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
   const d15 = sameStrikeChange_(atmStrike, atmStraddle, snap15m);
   const dStraddle15mPct = d15 == null ? null : d15 / (atmStraddle - d15) * 100;
   const currNetChgOi = totalPeChgOi - totalCeChgOi;
-  const dNetChgOiTick = prevSnap ? currNetChgOi - prevSnap.netChgOi : null;
-  const dNetChgOi5m = snap5m ? currNetChgOi - snap5m.netChgOi : null;
-  const dNetChgOi15m = snap15m ? currNetChgOi - snap15m.netChgOi : null;
+  const dNetChgOiTick = prevSnap && prevSnap.fullChain ? currNetChgOi - prevSnap.netChgOi : null;
+  const dNetChgOi5m = snap5m && snap5m.fullChain ? currNetChgOi - snap5m.netChgOi : null;
+  const dNetChgOi15m = snap15m && snap15m.fullChain ? currNetChgOi - snap15m.netChgOi : null;
   const dPcr5m = snap5m && snap5m.pcrOi ? pcrOi - snap5m.pcrOi : 0;
   const dPcr15m = snap15m && snap15m.pcrOi ? pcrOi - snap15m.pcrOi : 0;
   const dFutOiTick = prevSnap && futObj.oi > 0 && prevSnap.futOi > 0 ? futObj.oi - prevSnap.futOi : 0;
@@ -2688,6 +2753,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     liveDecoder: liveDecoder,
   });
 
+  if (missingFuture) mktInfo.marketStatus = 'WAIT FOR FUTURES';
   if (!isValidLiveChain || !isMarketOpenStatus_(mktInfo.marketStatus)) {
     conviction.verdict = 'WAIT — ' + (isValidLiveChain ? mktInfo.marketStatus : 'INCOMPLETE QUOTES');
     conviction.verdictReason = 'Waiting for an open market and valid live quotes.';
@@ -2753,7 +2819,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     paperSummary.detail = paperSummary.reason || paperSummary.status;
   }
 
-  // Save compact snapshot to CacheService only for live quoted chains (never cache Fut=0 & Straddle=0 pre-open rows)
+  // Keep a compact per-strike history. Missing futures never qualify an entry.
   if (isFreshNseTick) {
     saveHistoryCache_(symbol, history, {
       day: todayIst,
@@ -2779,7 +2845,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     cfg: cfg,
     cycle: cycle,
     latencyMs: latencyMs,
-    change, ageSeconds, syncMs, sourceQuote:payload.sourceQuote || null,
+    change, ageSeconds, syncMs, inputAudit, sourceQuote:payload.sourceQuote || null,
     source: sourceLabel,
     istNowStr: istNowStr,
     nseTimestamp: nseTimestamp,
@@ -2829,7 +2895,7 @@ function processIncomingSnapshot_(payload, sourceLabel, cfg) {
     picks: picks,
     enriched: enriched,
     paperSummary: paperSummary,
-    scanSummaries: payload.scanSummaries || [],
+    scanSummaries: scans,
   };
 
   renderChainSheet_(ctx);
@@ -3715,7 +3781,8 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
   }
 
   // 2. Block phantom entries outside active intraday trading window (09:16-15:19 IST, >18m TTE, Market Open)
-  const entryWindowOpen = cfg.paperEnabled && marketIsOpen && istHHMM >= 916 && istHHMM < 1520 && state.tteMinutes > 18;
+  const quoteHHMM = Number(Utilities.formatDate(new Date(state.tickMs), 'Asia/Kolkata', 'HHmm'));
+  const entryWindowOpen = cfg.paperEnabled && marketIsOpen && quoteHHMM >= 916 && istHHMM >= 916 && istHHMM < 1520 && state.tteMinutes > 18;
   if (!entryWindowOpen) {
     summary.reason = !marketIsOpen ? 'Market closed or unconfirmed' :
       state.tteMinutes <= 18 ? 'Too close to expiry' : 'Outside entry hours · 09:16 to 15:19 IST';
@@ -3793,15 +3860,14 @@ function runPaperTradeEngine_(ss, cfg, props, state) {
     sideCand === 'PE' &&
     !wallBreak &&
     dayOpenDiffPct > 0.05 &&
-    (state.pcrChgOi || 1) >= 1.30 &&
+    state.pcrChgOi != null && state.pcrChgOi >= 1.30 &&
     (!state.chartMetrics || !state.chartMetrics.orbReady || state.spot >= state.chartMetrics.orb15Low) &&
     !(state.conviction.topScore >= 89 && decAct === 'ROLL DOWN');
   const counterTrendCe =
     sideCand === 'CE' &&
     !wallBreak &&
     dayOpenDiffPct < -0.05 &&
-    (state.pcrChgOi || 1) > 0 &&
-    (state.pcrChgOi || 1) <= 0.72 &&
+    state.pcrChgOi != null && state.pcrChgOi <= 0.72 &&
     (state.totalCeChgOi || 0) > 0 &&
     (!state.chartMetrics || !state.chartMetrics.orbReady || state.spot <= state.chartMetrics.orb15High) &&
     !(state.conviction.topScore >= 89 && decAct === 'ROLL UP');
@@ -4047,7 +4113,7 @@ function renderTerminalSheet_(ctx) {
     .setBackground(ctx.conviction.verdictBg)
     .setFontColor(ctx.conviction.verdictFg);
   sh.getRange('F3:N3').setValue(ctx.conviction.verdictReason);
-  setStatusLine_(sh, gapText + '    •    PAPER   /   ' + ctx.paperSummary.detail + '    •    ' + ctx.blockStatus.label +
+  setStatusLine_(sh, gapText + '   •   ' + ctx.inputAudit.totals.strikes + ' strikes    •    PAPER   /   ' + ctx.paperSummary.detail + '    •    ' + ctx.blockStatus.label +
     (ctx.blockStatus.eligible ? ' counted' : ' excluded'), /^(OPEN|ENTERED)/.test(ctx.paperSummary.status));
 
   const gexRegime = ctx.totalNetGex < 0 ? 'SHORT GAMMA (TREND)' : 'LONG GAMMA (PIN)';
@@ -4061,7 +4127,7 @@ function renderTerminalSheet_(ctx) {
     ['Spot / tick Δ', showChange(ctx.spot, ctx.change.spot), 'Futures LTP', ctx.futObj.ltp ? ctx.futObj.ltp.toFixed(2) + ' (' + fmtSigned_(ctx.futObj.pChange, 2) + '%)' : 'N/A', 'Basis (Fut-Spot)', ctx.futObj.ltp ? fmtSigned_(ctx.futObj.basis, 2) : 'N/A', ''],
     ['India VIX (Chg%)', ctx.indicesInfo.vix.last ? ctx.indicesInfo.vix.last.toFixed(2) + ' (' + fmtSigned_(ctx.indicesInfo.vix.percentChange, 2) + '%)' : 'N/A', 'Futures OI', ctx.futObj.oi ? fmtLakh_(ctx.futObj.oi) : 'N/A', 'Fut Volume', ctx.futObj.volume ? fmtLakh_(ctx.futObj.volume) : 'N/A', ''],
     ['ATM Strike', ctx.atmStrike, ctx.change.rolled ? 'ATM Straddle (roll)' : 'ATM Straddle', showChange(ctx.atmStraddle, ctx.change.atm), 'Implied Move', ctx.atmStraddle ? '±' + ctx.impliedMovePts.toFixed(0) + ' (' + ctx.impliedMovePct.toFixed(2) + '%)' : 'N/A', ''],
-    ['Synthetic Spot', ctx.syntheticSpot.toFixed(1), 'PCR (Total OI)', ctx.pcrOi.toFixed(2), 'PCR (ChgOI)', ctx.pcrChgOi.toFixed(2), ''],
+    ['Synthetic Spot', ctx.syntheticSpot.toFixed(1), 'PCR (Total OI)', ctx.pcrOi.toFixed(2), 'PCR (ChgOI)', ctx.pcrChgOi == null ? 'N/A' : ctx.pcrChgOi.toFixed(2), ''],
     ['Market Breadth', 'A:' + ctx.indicesInfo.breadth.advances + ' D:' + ctx.indicesInfo.breadth.declines + ffmcTag, 'GIFT Nifty', ctx.mktInfo.giftNifty || '--', 'Lot / TTE Mins', ctx.lotSize + ' / ' + Math.round(ctx.tte.minutes) + 'm', ''],
   ];
   sh.getRange('A6:G10').setValues(leftBlock);
@@ -4136,15 +4202,16 @@ function renderTerminalSheet_(ctx) {
     const decLine = ctx.liveDecoder
       ? '🔎 LIVE DECODER (' + ctx.liveDecoder.window + '): ' + ctx.liveDecoder.summary
       : '🔎 LIVE DECODER: Warming up tick/5m strike deltas...';
+    const clocks = Object.entries(ctx.inputAudit.times).map(([key,ts]) => key + ' ' + (ts ? ts.split(' ').pop() : '—'));
     const parts = [];
     if (ctx.smartMoney && ctx.smartMoney.partDate) {
-      const fiiVolTag = ctx.smartMoney.fiiFutIdxVolNet ? ' (Vol ' + fmtLakh_(ctx.smartMoney.fiiFutIdxVolNet) + ')' : '';
+      const fiiVolTag = ctx.smartMoney.volAsOf ? ' (Vol ' + ctx.smartMoney.volAsOf + ' ' + fmtLakh_(ctx.smartMoney.fiiFutIdxVolNet) + ')' : '';
       const stkTag = ctx.smartMoney.fiiFutStkNet ? ' | StkFut: ' + fmtLakh_(ctx.smartMoney.fiiFutStkNet) : '';
       parts.push(
         'EOD FII/DII (' + ctx.smartMoney.partDate + '): IdxFut ' + fmtLakh_(ctx.smartMoney.fiiFutIdxNet) + fiiVolTag +
         stkTag +
         ' (' + ctx.smartMoney.smartBias + ')' +
-        ' | Cash: ' + fmtSigned_(ctx.smartMoney.fiiCashNet, 0) + '/' + fmtSigned_(ctx.smartMoney.diiCashNet, 0) + 'Cr'
+        (ctx.smartMoney.cashDate ? ' | Cash ' + ctx.smartMoney.cashDate + ' ' + fmtSigned_(ctx.smartMoney.fiiCashNet, 0) + '/' + fmtSigned_(ctx.smartMoney.diiCashNet, 0) + 'Cr' : '')
       );
     }
     if (ctx.liveInstFlow) {
@@ -4165,7 +4232,7 @@ function renderTerminalSheet_(ctx) {
       parts.push(gSub.join(' '));
     }
     if (ctx.rvPct != null && ctx.rvPct > 0) {
-      parts.push('RV: ' + Number(ctx.rvPct).toFixed(1) + '%');
+      parts.push('Annual vol ' + ctx.inputAudit.rvDay + ' ' + Number(ctx.rvPct).toFixed(1) + '%');
     }
     if (ctx.preOpenFo && (ctx.preOpenFo.advances || ctx.preOpenFo.declines)) {
       parts.push('PreOpen F&O: ' + ctx.preOpenFo.advances + '/' + ctx.preOpenFo.declines + ' (B/S ' + (ctx.preOpenFo.buySellRatio || 1) + ')');
@@ -4180,7 +4247,7 @@ function renderTerminalSheet_(ctx) {
       parts.push('F&O Ban: ' + ctx.smartMoney.banList.join(','));
     }
     const intelLine = decLine + '\n' + (parts.length ? '🧠 DEEP NSE INTEL | ' + parts.join(' | ') : '🧠 DEEP NSE INTEL | Waiting for exchange Greeks & FII telemetry...');
-    r30.setValue(intelLine).setBackground('#0f172a').setFontColor('#38bdf8').setFontWeight('bold').setFontSize(9);
+    r30.setValue(intelLine + '\nNSE times (IST)   ' + clocks.join('   ·   ')).setBackground('#0f172a').setFontColor('#38bdf8').setFontWeight('bold').setFontSize(9);
   } catch (r30Err) {}
 }
 
@@ -4224,7 +4291,7 @@ function renderChainSheet_(ctx) {
       Number(row.ce.ltp.toFixed(2)),
       Number(row.ce.pChg.toFixed(1)),
       row.strike,
-      Number(row.straddleLtp.toFixed(1)),
+      row.straddleLtp ?? '',
       Number(row.netGexCr.toFixed(2)),
       Number(row.strikePcr.toFixed(2)),
       wallTag || '--',
@@ -4318,8 +4385,8 @@ function renderRadarSheet_(ctx) {
     const bias = scan ? scan.verdict : mappedSym === ctx.symbol ? ctx.conviction.verdict : '--';
     return [
       idxObj.index,
-      Number(idxObj.last.toFixed(1)),
-      Number(idxObj.variation.toFixed(1)),
+      Number(idxObj.last.toFixed(2)),
+      Number(idxObj.variation.toFixed(2)),
       Number(idxObj.percentChange.toFixed(2)),
       Number(idxObj.open.toFixed(1)),
       Number(idxObj.high.toFixed(1)),
@@ -4328,7 +4395,7 @@ function renderRadarSheet_(ctx) {
       pcrStr,
       gexStr,
       bias,
-      '1Y H/L: ' + idxObj.yearHigh + '/' + idxObj.yearLow,
+      scan ? scan.expiry + ' · ' + scan.timestamp.slice(-8) : '1Y H/L: ' + idxObj.yearHigh + '/' + idxObj.yearLow,
     ];
   });
   if (idxRows.length) {
@@ -4353,7 +4420,7 @@ function renderRadarSheet_(ctx) {
         r.ce.chgOi,
         r.pe.chgOi,
         gVal,
-        Number(r.straddleLtp.toFixed(2)),
+        r.straddleLtp ?? '',
       ]);
       ascPairs.push({ strike: r.strike, gex: gVal });
     } else {
@@ -4408,7 +4475,7 @@ function renderRadarSheet_(ctx) {
     ]);
     if (ctx.oiSpurts) {
       const q = ctx.oiSpurts.quadCounts || {};
-      const mwStr = ctx.mwpl ? ((ctx.mwpl.symbolPct != null ? ' | MWPL: ' + ctx.mwpl.symbolPct + '%' : '') + ((ctx.mwpl.nearBan || []).length ? ' | NearBan: ' + ctx.mwpl.nearBan.slice(0, 3).join(',') : '')) : '';
+      const mwStr = ctx.mwpl ? (' | ' + ctx.mwpl.asOf + (ctx.mwpl.symbolPct != null ? ' | MWPL: ' + ctx.mwpl.symbolPct + '%' : '') + ((ctx.mwpl.nearBan || []).length ? ' | NearBan: ' + ctx.mwpl.nearBan.slice(0, 3).join(',') : '')) : '';
       smRows.push([
         'NSE OI Spurts (LIVE ' + (ctx.oiSpurts.ts || '--') + ')', '',
         'RR(Long): ' + (q.RR || 0) + ' | SR(Cov): ' + (q.SR || 0), '',
@@ -4430,7 +4497,7 @@ function renderRadarSheet_(ctx) {
     if (li.foOrdersToTrade) liNotes.push('O/T: ' + li.foOrdersToTrade + 'x');
     if (li.idxOptPremRelPct) liNotes.push('IdxOpt vs D-1: ' + fmtSigned_(li.idxOptPremRelPct, 1) + '%');
     if (li.foAvgTrade) liNotes.push('F&O AvgTrd: Rs ' + li.foAvgTrade);
-    if (ctx.rvPct != null && ctx.rvPct > 0) liNotes.push('RV: ' + Number(ctx.rvPct).toFixed(1) + '%');
+    if (ctx.rvPct != null && ctx.rvPct > 0) liNotes.push('Annual vol ' + ctx.inputAudit.rvDay + ' ' + Number(ctx.rvPct).toFixed(1) + '%');
     if (po && (po.advances || po.declines)) liNotes.push('PreOpen F&O: ' + po.advances + '/' + po.declines + ' B/S ' + (po.buySellRatio || 1));
     if (gs && (gs.netCharm || gs.avgVolga || gs.avgZomma)) liNotes.push('Chm/Vlg/Zma: ' + fmtSigned_(gs.netCharm || 0, 3) + '/' + fmtSigned_(gs.avgVolga || 0, 3) + '/' + fmtSigned_(gs.avgZomma || 0, 4));
     if ((li.topUnderlyings || []).length) liNotes.push('Top F&O: ' + li.topUnderlyings.slice(0, 3).join(', '));
@@ -4605,7 +4672,9 @@ function ensureTickLayout_(ss, props) {
   term.getRange('L22').setValue('Tick Δ');
   term.getRange('D8').setNote('Call LTP + put LTP at the current spot ATM. Change since the preceding recorded ATM total. A roll means the ATM strike changed.');
   term.getRange('L2').setNote('Time from the NSE quote to the displayed sync time, in seconds. Processing time is separate.');
-  term.setRowHeight(4,36);
+  term.setRowHeight(4,42);
+  term.setRowHeight(30,108);
+  chain.getRange('R3:R').setNumberFormat('0.00');
   term.setRowHeight(6,40);
   term.setRowHeight(8,40);
   SpreadsheetApp.flush();
@@ -4623,8 +4692,8 @@ function appendTapeRow_(ctx) {
     ctx.nseTimestamp,
     ctx.symbol,
     Number(ctx.spot.toFixed(2)),
-    Number((ctx.futObj.ltp || 0).toFixed(2)),
-    Number((ctx.futObj.basis || 0).toFixed(2)),
+    ctx.futObj.ltp > 0 ? Number(ctx.futObj.ltp.toFixed(2)) : '',
+    ctx.futObj.ltp > 0 ? Number(ctx.futObj.basis.toFixed(2)) : '',
     ctx.indicesInfo.vix.last ? Number(ctx.indicesInfo.vix.last.toFixed(2)) : '',
     ctx.atmStrike,
     ctx.atmStraddle,
@@ -4632,7 +4701,7 @@ function appendTapeRow_(ctx) {
     ctx.totalPeOi,
     ctx.totalPeChgOi - ctx.totalCeChgOi,
     Number(ctx.pcrOi.toFixed(2)),
-    Number(ctx.pcrChgOi.toFixed(2)),
+    ctx.pcrChgOi == null ? '' : Number(ctx.pcrChgOi.toFixed(2)),
     Number(ctx.totalNetGex.toFixed(2)),
     ctx.maxPain,
     ctx.conviction.ceTotal,
@@ -4664,7 +4733,7 @@ function updateConfigExpiries_(ss, expiries, nextHoliday, scheduleText) {
   if (!sh) return;
   if (!sh.getRange('A19').getValue()) {
     sh.getRange('A19:C20').setValues([
-      ['Auto Market Schedule', '09:15-15:30 IST (Auto Holiday)', 'Managed automatically by Chrome CDP / Extension using NSE Holiday Master'],
+      ['Auto Market Schedule', '09:15-15:45 IST (expiring index 15:30)', 'Managed automatically by Chrome CDP / Extension using NSE Holiday Master'],
       ['Next NSE FO Holiday', '--', 'Auto-synced from /api/holiday-master?type=trading'],
     ]);
     sh.getRange('A19:A20').setBackground('#f8fafc').setFontWeight('bold').setFontColor('#1e293b');
@@ -4701,7 +4770,7 @@ function resolveLotSize_(symbol, override, exchangeSize) {
     .find((n) => Number.isSafeInteger(n) && n > 0) || 0;
 }
 
-function extractFutures_(futPayload, spot, lotSize) {
+function extractFutures_(futPayload, spot, lotSize, symbol, timestamp) {
   const out = { ltp: 0, change: 0, pChange: 0, oi: 0, volume: 0, basis: 0, lotSize: lotSize, contract: '--', vsOpen: 0, dayRangePos: 50 };
   if (!futPayload || !futPayload.data || !futPayload.data.length) return out;
 
@@ -4710,7 +4779,10 @@ function extractFutures_(futPayload, spot, lotSize) {
     const raw = (it && it.expiryDate) || (String((it && it.contract) || '').match(/\d{2}-[A-Za-z]{3}-\d{4}/) || [])[0] || '';
     return raw ? parseNseDate_(raw, 15, 30, 0) : Infinity;
   };
-  const sortedFut = futPayload.data.slice().sort((a, b) => getFutExpMs(a) - getFutExpMs(b));
+  const sortedFut = futPayload.data.filter(d => !symbol || (d.underlying === symbol &&
+    d.instrumentType === 'FUTIDX' && Number.isFinite(getFutExpMs(d)) &&
+    sessionDate_(d.expiryDate) >= sessionDate_(timestamp))).sort((a, b) => getFutExpMs(a) - getFutExpMs(b));
+  if (!sortedFut.length) return out;
   const d0 = sortedFut[0];
   out.ltp = Number(d0.lastPrice) || 0;
   out.change = Number(d0.change) || 0;
@@ -4800,10 +4872,10 @@ function extractIndicesInfo_(allIndices, constituents) {
   return res;
 }
 
-function extractMarketStatus_(mktPayload, giftPayload, nseTimestamp) {
+function extractMarketStatus_(mktPayload, giftPayload, nseTimestamp, futures) {
   const out = { marketStatus: 'UNKNOWN', giftNifty: '--' };
   if (mktPayload && Array.isArray(mktPayload.marketState) && mktPayload.marketState.length) {
-    const fo = mktPayload.marketState.find((m) => String(m.market).toLowerCase().indexOf('capital') >= 0) || mktPayload.marketState[0];
+    const fo = mktPayload.marketState.find((m) => String(m.market).toLowerCase().indexOf('capital') >= 0) || {};
     const mstat = String(fo.marketStatus || 'UNKNOWN').toUpperCase();
     const mmsg = String(fo.marketStatusMessage || '').toUpperCase();
     out.marketStatus = mmsg.indexOf('CLOSE') >= 0 || mmsg.indexOf('HALT') >= 0 ? 'CLOSE' : mstat;
@@ -4811,10 +4883,20 @@ function extractMarketStatus_(mktPayload, giftPayload, nseTimestamp) {
     if (isMarketOpenStatus_(out.marketStatus) && marketDate && nseTimestamp &&
         !nseTimestamp.toUpperCase().startsWith(marketDate[0].toUpperCase())) out.marketStatus = 'STALE';
   }
-  if (mktPayload && mktPayload.giftnifty && mktPayload.giftnifty.LASTPRICE) {
-    out.giftNifty = mktPayload.giftnifty.LASTPRICE + ' (' + mktPayload.giftnifty.PERCHANGE + '%)';
-  } else if (giftPayload && giftPayload.lastprice) {
-    out.giftNifty = Number(giftPayload.lastprice).toFixed(1) + ' (' + fmtSigned_(giftPayload.perchange || 0, 2) + '%)';
+  const foStatus = futures && futures.marketStatus;
+  if (foStatus && foStatus.market === 'FO') {
+    const sameDay = sessionDate_(foStatus.marketCurrentTradingDate) === sessionDate_(nseTimestamp);
+    out.marketStatus = !sameDay ? 'STALE' : /close|halt/i.test(foStatus.marketStatusMessage || '') ?
+      'CLOSE' : String(foStatus.marketOpenOrClose || 'UNKNOWN').toUpperCase();
+  }
+  const gift = asOfInput_(giftPayload, nseTimestamp, 'timestmp');
+  const alt = asOfInput_(mktPayload && mktPayload.giftnifty, nseTimestamp, 'TIMESTMP');
+  if (gift && gift.lastprice > 0) {
+    out.giftNifty = Number(gift.lastprice).toFixed(1) + ' (' + fmtSigned_(gift.perchange || 0, 2) + '%)';
+    out.giftTime = gift.timestmp;
+  } else if (alt && alt.LASTPRICE > 0) {
+    out.giftNifty = alt.LASTPRICE + ' (' + alt.PERCHANGE + '%)';
+    out.giftTime = alt.TIMESTMP;
   }
   return out;
 }
@@ -4965,6 +5047,7 @@ function tickChange_(curr, prev) {
 function sameStrikeChange_(strike, premium, ref) {
   if (!ref || !premium) return null;
   if (strike === ref.atmStrike) return priceDiff_(premium, ref.atmStraddle);
+  if (ref.pairs) return priceDiff_(premium, ref.pairs[String(strike)]);
   const pair = ref.strikes && ref.strikes[String(strike)];
   const ce = unpackHistLeg_(pair, 'ce'), pe = unpackHistLeg_(pair, 'pe');
   return ce && pe ? priceDiff_(premium, premiumSum_(ce.ltp, pe.ltp)) : null;
@@ -5002,8 +5085,8 @@ function saveHistoryCache_(symbol, history, curr) {
     futLtp: curr.futLtp || 0,
     futOi: curr.futOi,
     atmStraddle: curr.atmStraddle,
-    netChgOi: curr.netChgOi,
-    pcrOi: curr.pcrOi || 1,
+    netChgOi: curr.netChgOi, fullChain:true,
+    pcrOi: curr.pcrOi,
     strikes: compactStrikes,
   }]);
   // Retain 20 minutes even at the 10 s cadence. Downsample strike details after
@@ -5013,11 +5096,26 @@ function saveHistoryCache_(symbol, history, curr) {
   for (let i = 0; i < nextHist.length - 2; i++) {
     const h = nextHist[i];
     if (!h.strikes) continue;
-    if (h.tsMs < curr.tsMs - 390000 || h.tsMs - lastDetail < 25000) delete h.strikes;
-    else lastDetail = h.tsMs;
+    if (h.tsMs < curr.tsMs - 390000 || h.tsMs - lastDetail < 25000) {
+      // Preserve real nearby premiums for 15m comparisons across an ATM roll.
+      h.pairs = {};
+      const keys = Object.keys(h.strikes).sort((a,b) => Math.abs(a-h.atmStrike) - Math.abs(b-h.atmStrike));
+      for (const key of keys.slice(0,9)) {
+        const pair = h.strikes[key];
+        const ce = unpackHistLeg_(pair, 'ce'), pe = unpackHistLeg_(pair, 'pe');
+        if (ce && pe) h.pairs[key] = premiumSum_(ce.ltp, pe.ltp);
+      }
+      delete h.strikes;
+    } else lastDetail = h.tsMs;
   }
   try {
-    CacheService.getScriptCache().put(CACHE_KEY_HISTORY + '_' + symbol, JSON.stringify(nextHist), 21600);
+    let packed = JSON.stringify(nextHist);
+    for (let i = 0; packed.length > 98000 && i < nextHist.length - 2; i++) {
+      if (!nextHist[i].pairs) continue;
+      delete nextHist[i].pairs;
+      packed = JSON.stringify(nextHist);
+    }
+    CacheService.getScriptCache().put(CACHE_KEY_HISTORY + '_' + symbol, packed, 21600);
   } catch (e) {}
 }
 
@@ -5096,6 +5194,7 @@ function buildUiStateSummary_(ctx) {
     nseTimestamp: ctx.nseTimestamp,
     source: ctx.source,
     sourceQuote: ctx.sourceQuote,
+    inputAudit: ctx.inputAudit,
     syncMs: ctx.syncMs,
     symbol: ctx.symbol,
     expiry: ctx.expiry,
